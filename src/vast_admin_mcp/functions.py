@@ -1049,6 +1049,31 @@ def list_view_instances(cluster: str, tenant: str = None, name: str = None, path
     return result
 
 
+def _normalize_list_command_name(command_name: str, parser: TemplateParser) -> str:
+    """Accept YAML command keys or MCP tool names like list_data_protection_vast."""
+    raw = (command_name or "").strip()
+    if not raw:
+        raise ValueError("command_name is required")
+
+    candidates = [raw, raw.replace('_', '-'), raw.replace('-', '_')]
+    # list_data_protection_vast / list-data-protection-vast → data-protection
+    for prefix in ('list_', 'list-'):
+        for suffix in ('_vast', '-vast'):
+            if raw.startswith(prefix) and raw.endswith(suffix):
+                mid = raw[len(prefix):-len(suffix)]
+                candidates.extend([mid, mid.replace('_', '-'), mid.replace('-', '_')])
+
+    names = set(parser.get_command_names()) | set(parser.get_merged_command_names())
+    for cand in candidates:
+        if cand in names:
+            return cand
+
+    available_commands = ", ".join(sorted(names))
+    raise ValueError(
+        f"Command '{command_name}' not found. Available commands: {available_commands}"
+    )
+
+
 def list_fields(command_name: str) -> Dict:
     """
     Get available fields for a command with metadata.
@@ -1057,7 +1082,8 @@ def list_fields(command_name: str) -> Dict:
     including their types, units, and whether they're sortable or filterable.
     
     Args:
-        command_name: Name of the command (e.g., "views", "tenants", "snapshots")
+        command_name: YAML command name (e.g. "views", "data-protection") or MCP tool
+            name (e.g. "list_views_vast", "list_data_protection_vast")
     
     Returns:
         Dictionary containing:
@@ -1074,6 +1100,7 @@ def list_fields(command_name: str) -> Dict:
     Examples:
         - Get fields for views: list_fields("views")
         - Get fields for tenants: list_fields("tenants")
+        - Get fields via tool name: list_fields("list_data_protection_vast")
     """
     template_path = TEMPLATE_MODIFICATIONS_FILE
     default_template_path = get_default_template_path()
@@ -1081,16 +1108,15 @@ def list_fields(command_name: str) -> Dict:
         raise ValueError(f"Template modifications file not found: {template_path}")
     
     parser = TemplateParser(template_path, default_template_path=default_template_path)
+    command_name = _normalize_list_command_name(command_name, parser)
     
-    # Check if command exists
-    if command_name not in parser.get_command_names():
-        available_commands = ", ".join(parser.get_command_names())
-        raise ValueError(
-            f"Command '{command_name}' not found. Available commands: {available_commands}"
-        )
-    
-    fields_config = parser.get_fields(command_name)
-    args_config = parser.get_arguments(command_name)
+    # Merged commands expose field names only; regular commands have full field configs
+    if command_name in parser.get_merged_command_names():
+        fields_config = [{'name': n} for n in parser.get_merged_fields(command_name)]
+        args_config = parser.get_merged_arguments(command_name)
+    else:
+        fields_config = parser.get_fields(command_name)
+        args_config = parser.get_arguments(command_name)
     
     # Build a map of argument names to their config for quick lookup
     args_map = {arg.get('name', ''): arg for arg in args_config}
@@ -1098,7 +1124,7 @@ def list_fields(command_name: str) -> Dict:
     # Build fields list with metadata
     fields_list = []
     for field in fields_config:
-        # Skip hidden fields
+        # Skip hidden fields from the output-field list (arguments are returned separately)
         if field.get('hide', False):
             continue
         
@@ -1133,10 +1159,23 @@ def list_fields(command_name: str) -> Dict:
             'api_field': api_field,
             'description': field_desc
         })
+
+    # Always surface tool arguments (including hide/field:false flags like sync_stats)
+    arguments_list = []
+    for arg in args_config:
+        arguments_list.append({
+            'name': arg.get('name', ''),
+            'type': arg.get('type', 'str'),
+            'required': bool(arg.get('mandatory', False)),
+            'filterable': bool(arg.get('filter', False)),
+            'description': arg.get('description', ''),
+            'aliases': arg.get('aliases', []),
+        })
     
     return {
         'command': command_name,
-        'fields': fields_list
+        'fields': fields_list,
+        'arguments': arguments_list,
     }
 
 
@@ -1174,18 +1213,6 @@ def describe_tool(tool_name: str) -> Dict:
     """
     # Map tool names to their implementations
     tool_mappings = {
-        'list_views_vast': {
-            'type': 'dynamic',
-            'command': 'views'
-        },
-        'list_tenants_vast': {
-            'type': 'dynamic',
-            'command': 'tenants'
-        },
-        'list_snapshots_vast': {
-            'type': 'dynamic',
-            'command': 'snapshots'
-        },
         'list_performance_vast': {
             'type': 'static',
             'function': list_performance
@@ -1205,7 +1232,11 @@ def describe_tool(tool_name: str) -> Dict:
         'query_users_vast': {
             'type': 'static',
             'function': query_users
-        }
+        },
+        'describe_tool_vast': {
+            'type': 'static',
+            'function': describe_tool
+        },
     }
     
     # Add create tools if available
@@ -1264,10 +1295,28 @@ def describe_tool(tool_name: str) -> Dict:
     except ImportError:
         pass  # Create functions not available
 
-    # Add YAML-driven delete tools if available
+    # Discover ALL YAML-driven list / merged / delete tools (including data-protection)
     try:
-        delete_parser = TemplateParser(TEMPLATE_MODIFICATIONS_FILE, default_template_path=get_default_template_path())
-        for delete_cmd in delete_parser.get_all_delete_commands():
+        yaml_parser = TemplateParser(
+            TEMPLATE_MODIFICATIONS_FILE,
+            default_template_path=get_default_template_path(),
+        )
+        for command_name in yaml_parser.get_all_commands():
+            template = yaml_parser.get_template(command_name) or {}
+            if template.get('create_mcp_tool', True) is False:
+                continue
+            sanitized = command_name.replace('-', '_').replace(' ', '_')
+            tool_mappings[f'list_{sanitized}_vast'] = {
+                'type': 'dynamic',
+                'command': command_name,
+            }
+        for merged_name in yaml_parser.get_merged_command_names():
+            sanitized = merged_name.replace('-', '_').replace(' ', '_')
+            tool_mappings[f'list_{sanitized}_vast'] = {
+                'type': 'merged',
+                'command': merged_name,
+            }
+        for delete_cmd in yaml_parser.get_all_delete_commands():
             sanitized = delete_cmd.replace('-', '_').replace(' ', '_')
             tool_mappings[f'delete_{sanitized}_vast'] = {
                 'type': 'delete',
@@ -1277,7 +1326,6 @@ def describe_tool(tool_name: str) -> Dict:
         pass
     
     if tool_name not in tool_mappings:
-        # Also allow discovering dynamic list tools by name pattern
         available_tools = ", ".join(sorted(tool_mappings.keys()))
         raise ValueError(
             f"Tool '{tool_name}' not found. Available tools: {available_tools}"
@@ -1285,8 +1333,8 @@ def describe_tool(tool_name: str) -> Dict:
     
     tool_info = tool_mappings[tool_name]
     
-    if tool_info['type'] == 'dynamic':
-        # Handle dynamic tools (from YAML templates)
+    if tool_info['type'] in ('dynamic', 'merged'):
+        # Handle dynamic / merged list tools (from YAML templates)
         command_name = tool_info['command']
         template_path = TEMPLATE_MODIFICATIONS_FILE
         default_template_path = get_default_template_path()
@@ -1294,13 +1342,21 @@ def describe_tool(tool_name: str) -> Dict:
             raise ValueError(f"Template file not found: {template_path}")
         
         parser = TemplateParser(template_path, default_template_path=default_template_path)
-        template = parser.get_command_template(command_name)
-        if not template:
-            raise ValueError(f"Command '{command_name}' not found in template")
-        
-        description = parser.get_description(command_name)
-        args_config = parser.get_arguments(command_name)
-        fields_config = parser.get_fields(command_name)
+        if tool_info['type'] == 'merged':
+            template = parser.get_merged_command_template(command_name)
+            if not template:
+                raise ValueError(f"Merged command '{command_name}' not found in template")
+            description = parser.get_description(command_name)
+            args_config = parser.get_merged_arguments(command_name)
+            # Merged fields are names only; synthesize minimal field configs for return structure
+            fields_config = [{'name': n} for n in parser.get_merged_fields(command_name)]
+        else:
+            template = parser.get_command_template(command_name)
+            if not template:
+                raise ValueError(f"Command '{command_name}' not found in template")
+            description = parser.get_description(command_name)
+            args_config = parser.get_arguments(command_name)
+            fields_config = parser.get_fields(command_name)
         
         # Build arguments list
         arguments = []
@@ -1331,6 +1387,14 @@ def describe_tool(tool_name: str) -> Dict:
             else:
                 arg_dict['examples'] = []
                 arg_dict['accepted_formats'] = []
+
+            # Prefer concrete sync_stats examples for data-protection RPO questions
+            if arg.get('name') == 'sync_stats':
+                arg_dict['examples'] = [True, False]
+                arg_dict['accepted_formats'] = [
+                    'true when asking about RPO, lag, freshness, or how fast a DP updates',
+                    'false for inventory-only (peers/roles/health/policy)',
+                ]
             
             arguments.append(arg_dict)
         
@@ -1341,8 +1405,8 @@ def describe_tool(tool_name: str) -> Dict:
                 continue
             return_fields.append({
                 'name': field.get('name', ''),
-                'type': parser._infer_field_type(field),
-                'description': parser._generate_field_description(field)
+                'type': parser._infer_field_type(field) if hasattr(parser, '_infer_field_type') else 'string',
+                'description': parser._generate_field_description(field) if hasattr(parser, '_generate_field_description') else field.get('name', ''),
             })
         
         return_structure = {
@@ -1358,13 +1422,23 @@ def describe_tool(tool_name: str) -> Dict:
             f"{tool_name}(cluster='vast3115-var')",
             f"{tool_name}(cluster='vast3115-var', tenant='tenant1')"
         ]
+        if command_name == 'data-protection' or any(a.get('name') == 'sync_stats' for a in args_config):
+            examples.extend([
+                f"{tool_name}(cluster='vast144-var', sync_stats=True)",
+                f"{tool_name}(cluster='vast144-var', path='/test6', sync_stats=True)",
+            ])
         
         # Build common pitfalls
         pitfalls = [
             "Don't use cluster names without first calling list_clusters_vast to discover available clusters",
             "For views, use name not path when filtering",
-            "Use tenant:view_name format for view-specific operations"
+            "Use tenant:view_name format for view-specific operations",
         ]
+        if any(a.get('name') == 'sync_stats' for a in args_config):
+            pitfalls.append(
+                "For RPO / lag / 'how fast is DP updated' questions you MUST pass sync_stats=True; "
+                "without it Transfer/RPO/Duration/Sync Stats stay empty ('-')"
+            )
         
     elif tool_info['type'] == 'create':
         # Handle create tools (use introspection similar to static tools but with better parsing)

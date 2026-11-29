@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.9] - 2026-11-23
+
+### Added
+
+- **Data-protection enricher** -- `list_data_protection_vast` is still YAML-driven but now uses a named `enricher: data_protection` hook. Output is stream-centric (one row per replication stream) for multistream / group replication, with `Streams` and `Stby Streams` (`full|partial|none`). Optional `sync_stats` / `--sync-stats` fetches restore points and fills Transfer, RPO, Duration, Sync interval, and Sync Stats (RPO = age of last COMPLETE RP; SYNC In-Sync → `0`; Sync Stats averages up to 10 incremental COMPLETE RPs excluding initial/`point 1`). Whitelist adds `replicationrestorepoints` and `replicationstreams`. Tool/skill text instructs agents to set `sync_stats=true` for RPO/lag/freshness/"how fast is DP updated" questions.
+- **YAML `v:` hook** -- optional command-level enricher registered in `vast_admin_mcp.enrichers`, run after joins / `per_row_endpoints` and before field transform.
+
+### Changed
+
+- `list_data_protection_vast` no longer collapses peers to `replication_streams[0]` only; local-only paths still return a single row.
+- `describe_tool_vast` now discovers all YAML list/merged/delete tools (including `list_data_protection_vast`) instead of a hard-coded subset.
+- `list_fields_vast` accepts tool names like `list_data_protection_vast`, and returns an `arguments` list so flags such as `sync_stats` are visible.
+
+### Fixed
+
+- **Docker Image CVEs** -- Dockerfile upgrades `libzstd1` (CVE-2026-124851) and `login`/`passwd` (CVE-2026-135901) so `scan_image [trivy]` stays green.
+- **Ordering with Missing Values** -- `apply_ordering` no longer raises `TypeError: '<' not supported between instances of 'str' and 'int'` when sorting a numeric column (e.g. IOPS, latency) that has `None` values, or a column that mixes numbers and strings. Missing values sort first in ascending order; capacity-like fields still treat them as 0.
+- **Expired cache entries** -- `CacheManager` now drops expired entries of a cache on every write. Before, an expired entry was only removed when the same key was read again, so per-request clients (`bearer_client`, keyed by token fingerprint) piled up for every rotated VMS token and were never freed on a long-running HTTP server.
+
 ## [0.2.8] - 2026-11-18
 
 ### Added

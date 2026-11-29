@@ -7,6 +7,7 @@ with no TTL, and the X-VAST-Bearer header ignored for them.
 """
 
 import base64
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -16,7 +17,14 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from vast_admin_mcp import client as client_module
 from vast_admin_mcp import request_auth
-from vast_admin_mcp.request_auth import PerRequestAuthRequired, parse_bearer_header, uses_per_request_auth
+from vast_admin_mcp.request_auth import (
+    MAX_SIGN_IN_URL_LENGTH,
+    SIGN_IN_URL_HOSTS_ENV,
+    PerRequestAuthRequired,
+    parse_bearer_header,
+    parse_sign_in_url,
+    uses_per_request_auth,
+)
 
 PASSWORD_CLUSTER = {
     "cluster": "pw.example.com",
@@ -218,6 +226,79 @@ class TestTokenRejection(Base):
             ex.template_parser = type("TP", (), {"get_api_whitelist": lambda self: {"views": ["get"]}})()
             with self.assertRaises(PerRequestTokenRejected):
                 ex._execute_api_calls("views", {"views": {}})
+
+
+class TestSignInUrl(Base):
+    SIGN_IN = "https://octo.selab.vastdata.com/developers?tab=mcp"
+    BAD_TOKEN = b'{"detail":"Given token not valid for any token type","code":"token_not_valid"}'
+
+    def test_parse_sign_in_url_validation(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(SIGN_IN_URL_HOSTS_ENV, None)
+            self.assertEqual(parse_sign_in_url(self.SIGN_IN), self.SIGN_IN)
+            self.assertEqual(parse_sign_in_url(f"  {self.SIGN_IN}  "), self.SIGN_IN)
+            self.assertIsNone(parse_sign_in_url(None))
+            self.assertIsNone(parse_sign_in_url(""))
+            self.assertIsNone(parse_sign_in_url("http://octo.selab.vastdata.com/developers"))
+            self.assertIsNone(parse_sign_in_url("javascript:alert(1)"))
+            self.assertIsNone(parse_sign_in_url("https://"))
+            self.assertIsNone(parse_sign_in_url("https://user:pass@octo.selab.vastdata.com/login"))
+            self.assertIsNone(parse_sign_in_url("https://user@octo.selab.vastdata.com/login"))
+            self.assertIsNone(parse_sign_in_url("https://octo.selab.vastdata.com/a\nb"))
+            self.assertIsNone(parse_sign_in_url("https://octo.selab.vastdata.com/a b"))
+            self.assertIsNone(parse_sign_in_url("https://octo.selab.vastdata.com:badport/a"))
+            self.assertIsNone(parse_sign_in_url("https://octo.selab.vastdata.com/" + "a" * MAX_SIGN_IN_URL_LENGTH))
+
+    def test_parse_sign_in_url_host_allowlist(self):
+        with patch.dict(os.environ, {SIGN_IN_URL_HOSTS_ENV: " OCTO.selab.vastdata.com , mcp-broker.selab.vastdata.com "}):
+            self.assertEqual(parse_sign_in_url(self.SIGN_IN), self.SIGN_IN)
+            self.assertEqual(
+                parse_sign_in_url("https://mcp-broker.selab.vastdata.com"),
+                "https://mcp-broker.selab.vastdata.com",
+            )
+            self.assertIsNone(parse_sign_in_url("https://evil.example.com/login"))
+
+    def test_missing_token_uses_sign_in_url_when_valid(self):
+        with patch.dict(os.environ, {SIGN_IN_URL_HOSTS_ENV: "octo.selab.vastdata.com"}):
+            with with_headers({"X-VAST-Sign-In-URL": self.SIGN_IN}):
+                with self.assertRaises(PerRequestAuthRequired) as ctx:
+                    client_module.create_vast_client("cluster-one")
+        msg = str(ctx.exception)
+        self.assertIn(self.SIGN_IN, msg)
+        self.assertIn("Sign in to VAST", msg)
+        self.assertNotIn("X-VAST-Bearer", msg)
+
+    def test_missing_token_ignores_invalid_or_unlisted_sign_in_url(self):
+        with patch.dict(os.environ, {SIGN_IN_URL_HOSTS_ENV: "octo.selab.vastdata.com"}):
+            for bad in ("http://octo.selab.vastdata.com/login", "https://evil.example.com/login"):
+                with with_headers({"X-VAST-Sign-In-URL": bad}):
+                    with self.assertRaises(PerRequestAuthRequired) as ctx:
+                        client_module.create_vast_client("cluster-one")
+                self.assertIn("X-VAST-Bearer", str(ctx.exception))
+                self.assertNotIn(bad, str(ctx.exception))
+
+    def test_rejected_token_uses_sign_in_url_when_valid(self):
+        from vast_admin_mcp.request_auth import PerRequestTokenRejected
+        with patch.dict(os.environ, {SIGN_IN_URL_HOSTS_ENV: "octo.selab.vastdata.com"}):
+            for status, body in ((403, self.BAD_TOKEN), (401, b"{}")):
+                self.response = FakeResponse(status, body)
+                with with_headers({"X-VAST-Bearer": f"cluster-one=expired-{status}", "X-VAST-Sign-In-URL": self.SIGN_IN}):
+                    with self.assertRaises(PerRequestTokenRejected) as ctx:
+                        client_module.create_vast_client("cluster-one").views.get()
+                msg = str(ctx.exception)
+                self.assertIn(self.SIGN_IN, msg)
+                self.assertIn("sign in again at", msg)
+
+    def test_rejected_token_ignores_unlisted_sign_in_url(self):
+        from vast_admin_mcp.request_auth import PerRequestTokenRejected
+        self.response = FakeResponse(403, self.BAD_TOKEN)
+        with patch.dict(os.environ, {SIGN_IN_URL_HOSTS_ENV: "octo.selab.vastdata.com"}):
+            with with_headers({"X-VAST-Bearer": "cluster-one=expired", "X-VAST-Sign-In-URL": "https://evil.example.com/login"}):
+                with self.assertRaises(PerRequestTokenRejected) as ctx:
+                    client_module.create_vast_client("cluster-one").views.get()
+        msg = str(ctx.exception)
+        self.assertIn("get a new one", msg)
+        self.assertNotIn("evil.example.com", msg)
 
 
 if __name__ == "__main__":

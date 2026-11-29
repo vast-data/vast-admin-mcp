@@ -5,7 +5,7 @@ ARG SOURCE_IMAGE_PREFIX=""
 FROM ${SOURCE_IMAGE_PREFIX}python:3.13-slim
 
 # Build arguments for versioning
-ARG VERSION=0.2.8
+ARG VERSION=0.2.9
 ARG BUILD_DATE
 ARG VCS_REF
 
@@ -17,11 +17,10 @@ LABEL org.opencontainers.image.title="VAST Admin MCP Server" \
       org.opencontainers.image.source="https://github.com/vast-data/vast-admin-mcp" \
       org.opencontainers.image.revision="${VCS_REF}" \
       org.opencontainers.image.vendor="VAST Data" \
-      org.opencontainers.image.authors="Haim Marko <haim.marko@vastdata.com>" \
       org.opencontainers.image.licenses="MIT"
 
 # Install jq and upgrade Debian packages with known CVEs from Trivy
-# gzip, glibc (libc6/libc-bin), pcre2, sqlite3, perl-base, zlib1g
+# gzip, glibc (libc6/libc-bin), pcre2, sqlite3, perl-base, zlib1g, zstd, shadow
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     jq \
@@ -31,6 +30,9 @@ RUN apt-get update && \
     libc6 \
     libpcre2-8-0 \
     libsqlite3-0 \
+    libzstd1 \
+    login \
+    passwd \
     perl-base \
     zlib1g \
     && rm -rf /var/lib/apt/lists/*
