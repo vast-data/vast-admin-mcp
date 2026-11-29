@@ -45,7 +45,7 @@ class TestListTemplateOrion444059(unittest.TestCase):
     def test_delete_cmds_loaded_without_tenants(self):
         parser = _parser()
         cmds = parser.get_all_delete_commands()
-        self.assertEqual(sorted(cmds), ['s3_keys', 'users', 'viewpolicies', 'views', 'vippools'])
+        self.assertEqual(sorted(cmds), ['groups', 's3_keys', 'users', 'viewpolicies', 'views', 'vippools'])
         self.assertNotIn('tenants', cmds)
 
     def test_whitelist_methods(self):

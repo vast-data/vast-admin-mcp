@@ -111,7 +111,7 @@ Use `list_alarms_vast` for active or historical alerts. Use `list_events_vast` f
 
 ### Protection And Snapshots
 
-Use `list_data_protection_vast`, `list_protection_policies_vast`, and `list_snapshots_vast` to inspect replication, protection policies, protected paths, and snapshots. For create requests, verify cluster, tenant, path, snapshot name, and retention before calling `create_snapshot_vast`.
+Use `list_data_protection_vast`, `list_protection_policies_vast`, and `list_snapshots_vast` to inspect replication, protection policies, protected paths, and snapshots. `list_data_protection_vast` returns one row per replication stream (multistream expands). **Always pass `sync_stats=true`** when the user asks about RPO, lag, freshness, how fast/often a DP relationship updates, transfer progress, or sync performance (e.g. "what is the RPO of /test6", "how fast is this DP updated") — combine with `path`/`name` filters. Inventory-only questions (list peers/roles/health/policy) can omit it. For create requests, verify cluster, tenant, path, snapshot name, and retention before calling `create_snapshot_vast`.
 
 ### Identity And S3
 

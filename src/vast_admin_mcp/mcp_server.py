@@ -29,6 +29,14 @@ def _make_result(data: Any) -> ToolResult:
     text = json.dumps(data, default=str) if not isinstance(data, str) else data
     return ToolResult(content=[TextContent(type="text", text=text)])
 
+
+def _run_write(dry_run: bool, func, *args, **kwargs) -> Any:
+    """Run a write function; with dry_run, nothing is sent and the recorded requests are returned."""
+    from .write_control import dry_run as dry_run_scope, dry_run_result
+    with dry_run_scope(bool(dry_run)) as recorded:
+        result = func(*args, **kwargs)
+    return dry_run_result(recorded) if recorded is not None else result
+
 from .functions import (
     list_clusters, list_performance, list_performance_graph, list_monitors, list_dynamic, list_view_instances, list_fields, describe_tool, query_users,
     list_dataflow
@@ -97,8 +105,9 @@ if True:  # Always import, but only register when read_write=True
         from .create_functions import (
             create_view, create_view_from_template, create_snapshot, create_clone, create_quota,
             create_support_bundle, create_tenant, create_vippool, create_user, create_viewpolicy,
-            create_s3_key,
+            create_s3_key, create_group,
         )
+        from .dataengine_functions import enable_dataengine
         CREATE_FUNCTIONS_AVAILABLE = True
     except ImportError as e:
         logging.warning(f"Create functions not available: {e}")
@@ -114,6 +123,8 @@ if True:  # Always import, but only register when read_write=True
         create_user = None
         create_viewpolicy = None
         create_s3_key = None
+        create_group = None
+        enable_dataengine = None
 
 try:
     from .delete_functions import delete_dynamic
@@ -816,18 +827,20 @@ def start_mcp(
             logging.error(f"Error listing view instances: {e}")
             raise
 
-    @mcp.tool(name="list_fields_vast", description="Get available fields for a command with types, units, and sortable/filterable metadata")
+    @mcp.tool(name="list_fields_vast", description="Get available fields and arguments for a command (accepts YAML names like data-protection or tool names like list_data_protection_vast)")
     async def list_fields_mcp(
         command_name: str
     ):
         """
-        Get available fields for a command with metadata.
+        Get available fields and arguments for a command with metadata.
         
         This tool helps LLMs understand what fields are available for a command,
         including their types, units, and whether they're sortable or filterable.
+        Also returns tool arguments (including flags like sync_stats).
         
         Args:
-            command_name (str): Name of the command (e.g., "views", "tenants", "snapshots")
+            command_name (str): YAML command name (e.g. "views", "data-protection")
+                or MCP tool name (e.g. "list_views_vast", "list_data_protection_vast")
         
         Returns:
             Dictionary containing:
@@ -840,6 +853,8 @@ def start_mcp(
               - filterable: Whether the field can be used for filtering
               - api_field: API parameter name (if different from display name)
               - description: Field description
+            - arguments: List of tool arguments (name/type/description), including
+              non-output flags such as sync_stats
         """
         try:
             result = list_fields(command_name=command_name)
@@ -937,6 +952,72 @@ def start_mcp(
                 raise
     except Exception as e:
         logging.warning(f"Could not register query_users_vast tool: {e}")
+
+    @mcp.tool(name="whoami_vast", description="Show who the VAST credentials of this request belong to on a cluster: username, user type, tenant and roles")
+    async def whoami_mcp(cluster: str):
+        """
+        Identify the caller on a VAST cluster. For per-user (per_request) clusters this is the owner of
+        the caller's own VMS token, as VMS reports it; for stored credentials, the configured user.
+
+        Args:
+            cluster: Cluster address or name. Required.
+        Returns:
+            {cluster, username, user_type, tenant_id, tenant_name, roles, auth}
+        """
+        try:
+            from .identity import whoami
+            return _make_result(whoami(cluster))
+        except Exception as e:
+            logging.error(f"Error identifying caller: {e}")
+            raise
+
+    @mcp.tool(name="dataengine_status_vast", description="Show the DataEngine provisioning status of a tenant (in_progress, completed or an error)")
+    async def dataengine_status_mcp(cluster: str, tenant: str):
+        """
+        DataEngine provisioning status of a tenant, as started by enable_dataengine_vast.
+
+        Args:
+            cluster: Cluster address or name. Required.
+            tenant: Tenant name. Required.
+        Returns:
+            The status object (status, started_at, completed_at, message, parameters).
+        """
+        try:
+            from .dataengine_functions import dataengine_status
+            return _make_result(dataengine_status(cluster=cluster, tenant=tenant))
+        except Exception as e:
+            logging.error(f"Error reading DataEngine status: {e}")
+            raise
+
+    @mcp.tool(name="list_dataengine_kubernetes_clusters_vast", description="List the Kubernetes clusters registered for DataEngine in a tenant, with their namespaces and VRNs")
+    async def list_dataengine_kubernetes_clusters_mcp(cluster: str, tenant: str):
+        """
+        Args:
+            cluster: Cluster address or name. Required.
+            tenant: Tenant name. Required.
+        """
+        from .dataengine_functions import list_dataengine
+        return _make_result(list_dataengine('kubernetes_clusters', cluster=cluster, tenant=tenant))
+
+    @mcp.tool(name="list_dataengine_container_registries_vast", description="List the container registries registered for DataEngine in a tenant, with the Kubernetes cluster and namespace each serves")
+    async def list_dataengine_container_registries_mcp(cluster: str, tenant: str):
+        """
+        Args:
+            cluster: Cluster address or name. Required.
+            tenant: Tenant name. Required.
+        """
+        from .dataengine_functions import list_dataengine
+        return _make_result(list_dataengine('container_registries', cluster=cluster, tenant=tenant))
+
+    @mcp.tool(name="list_dataengine_mtls_vast", description="List the DataEngine mTLS credentials of a tenant (names and ids only; certificates and keys are never shown)")
+    async def list_dataengine_mtls_mcp(cluster: str, tenant: str):
+        """
+        Args:
+            cluster: Cluster address or name. Required.
+            tenant: Tenant name. Required.
+        """
+        from .dataengine_functions import list_dataengine
+        return _make_result(list_dataengine('mtls', cluster=cluster, tenant=tenant))
         import traceback
         logging.debug(traceback.format_exc())
 
@@ -1512,6 +1593,7 @@ def start_mcp(
             qos_policy: str = '',
             kafka_vip_pools: str = '',
             name: str = '',
+            dry_run: bool = False,
         ):
             """
             Create a view in a VAST cluster. Provide cluster and path at minimum.
@@ -1529,13 +1611,14 @@ def start_mcp(
                 qos_policy: QoS policy name that can help manage performance for the view.
                 kafka_vip_pools: Comma-separated VIP pool names or ids. Required when KAFKA is enabled.
                 name: Optional view name.
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
             Returns:
                 A list of client paths for the new view for the specified protocols. each item in the list will be a dictionary containing protocol and client path.
             """
             if not read_write:
                 raise ValueError(readonly_error_msg)
             try:
-                paths = create_view(
+                paths = _run_write(dry_run, create_view,
                     cluster=cluster,
                     tenant=tenant or 'default',
                     path=path or None,
@@ -1557,7 +1640,8 @@ def start_mcp(
         @mcp.tool(name="create_view_from_template_vast", description="Create a new VAST view from a predefined template")
         async def create_view_from_template_mcp(
             template: str = '',
-            count: int = 1
+            count: int = 1,
+            dry_run: bool = False,
         ):
             """
             Create a view in a VAST cluster based on a predefined template. Templates are defined in the view templates file.
@@ -1565,13 +1649,14 @@ def start_mcp(
             Args:
                 template: Template name defined in the view templates file.
                 count: Number of views to create from the template. Defaults to 1.
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
             Returns:
                 A list of client paths for the new view for the specified protocols. Each item in the list will be a dictionary containing protocol and client path.
             """
             if not read_write:
                 raise ValueError(readonly_error_msg)
             try:
-                paths = create_view_from_template(
+                paths = _run_write(dry_run, create_view_from_template,
                     template=template or None,
                     count=count or 1
                 )
@@ -1588,7 +1673,8 @@ def start_mcp(
             snapshot_name: str = '',
             expiry_time: str = '',
             indestructible: bool = False,
-            create_with_timestamp: bool = False
+            create_with_timestamp: bool = False,
+            dry_run: bool = False,
         ):
             """
             Create a snapshot for a view in a VAST cluster.
@@ -1601,13 +1687,14 @@ def start_mcp(
                 expiry_time: Expiry time (e.g., 2d, 3w, 1d6h, 30m). Optional.
                 indestructible: Whether to make the snapshot indestructible. Defaults to False.
                 create_with_timestamp: Whether to append a timestamp to the snapshot name. Defaults to False.
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
             Returns:
                 Snapshot creation details including cluster, tenant, path, snapshot name, and expiry information.
             """
             if not read_write:
                 raise ValueError(readonly_error_msg)
             try:
-                result = create_snapshot(
+                result = _run_write(dry_run, create_snapshot,
                     cluster=cluster,
                     tenant=tenant or 'default',
                     path=path or None,
@@ -1629,7 +1716,8 @@ def start_mcp(
             source_snapshot: str = '',
             destination_tenant: str = '',
             destination_path: str = '',
-            refresh: bool = False
+            refresh: bool = False,
+            dry_run: bool = False,
         ):
             """
             Create a clone from a snapshot in a VAST cluster.
@@ -1642,6 +1730,7 @@ def start_mcp(
                 destination_tenant: Destination tenant name (defaults to source tenant).
                 destination_path: Destination path for the clone. Required.
                 refresh: Whether to destroy existing clone before creating new one. Defaults to False, if there is a view configured at the destination path it will remain and will be linked to the new clone after creation.
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
             Returns:
                 When empty list is returned, clone was created successfully but no view exists at the destination path.
                 When a list with one item is returned, the item will be a dictionary containing access paths for the view linked to the clone per protocol.
@@ -1649,7 +1738,7 @@ def start_mcp(
             if not read_write:
                 raise ValueError(readonly_error_msg)
             try:
-                result = create_clone(
+                result = _run_write(dry_run, create_clone,
                     cluster=cluster,
                     source_tenant=source_tenant or 'default',
                     source_path=source_path or None,
@@ -1672,7 +1761,8 @@ def start_mcp(
             soft_limit: Optional[str] = None,
             files_hard_limit: Optional[int] = None,
             files_soft_limit: Optional[int] = None,
-            grace_period: Optional[int] = None
+            grace_period: Optional[int] = None,
+            dry_run: bool = False,
         ):
             """
             Use this tool to create or update quota for a specific path and tenant on a VAST cluster. This operation requires read-write mode.
@@ -1687,13 +1777,14 @@ def start_mcp(
                 files_soft_limit (int): Soft limit for number of files. If not specified, unlimited.
                 grace_period (int): Grace period in seconds for soft limit. If not specified, uses default.
 
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
             Returns:
                 A dictionary containing the created/updated quota information including Cluster, Tenant, Path, Name, Hard Limit, Soft Limit, Files Hard Limit, Files Soft Limit, and Grace Period.
             """
             if not read_write:
                 raise ValueError(readonly_error_msg)
             try:
-                result = create_quota(
+                result = _run_write(dry_run, create_quota,
                     cluster=cluster,
                     tenant=tenant or 'default',
                     path=path or None,
@@ -1728,6 +1819,7 @@ def start_mcp(
             cnode_filter: str = '',
             dnode_filter: str = '',
             luna_args: str = '',
+            dry_run: bool = False,
         ):
             """
             Create a support bundle on a VAST cluster. Requires read-write mode.
@@ -1784,6 +1876,7 @@ def start_mcp(
                     Use when the user specifies dnodes by name rather than ID.
                 luna_args: Luna arguments string (e.g., "perf_overview"). Optional, used for custom RCA bundles.
 
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
             Returns:
                 A dictionary containing bundle creation details: Cluster, ID, Name, State, Preset,
                 Start Time, End Time, Bundle File, Bundle URL, Send Now, Obfuscated, CNodes Only,
@@ -1801,7 +1894,7 @@ def start_mcp(
             if not read_write:
                 raise ValueError(readonly_error_msg)
             try:
-                result = create_support_bundle(
+                result = _run_write(dry_run, create_support_bundle,
                     cluster=cluster,
                     prefix=prefix,
                     start_time=start_time or None,
@@ -1830,6 +1923,7 @@ def start_mcp(
             cluster: str,
             name: str,
             client_ip_ranges: str,
+            dry_run: bool = False,
         ):
             """
             Create a tenant on a VAST cluster.
@@ -1839,11 +1933,12 @@ def start_mcp(
                 name: Tenant name. Required.
                 client_ip_ranges: Comma-separated IP or start-end ranges
                     (e.g. "10.0.0.1,10.0.0.10-10.0.0.20"). Required.
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
             """
             if not read_write:
                 raise ValueError(readonly_error_msg)
             try:
-                result = create_tenant(
+                result = _run_write(dry_run, create_tenant,
                     cluster=cluster,
                     name=name,
                     client_ip_ranges=client_ip_ranges,
@@ -1866,6 +1961,7 @@ def start_mcp(
             port_membership: str = 'ALL',
             cnode_ids: str = '',
             enabled: bool = True,
+            dry_run: bool = False,
         ):
             """
             Create a VIP pool. Always sends tenant_id explicitly.
@@ -1884,11 +1980,12 @@ def start_mcp(
                 port_membership: Port membership. Defaults to ALL.
                 cnode_ids: Optional comma-separated cnode names or ids.
                 enabled: Whether the pool is enabled. Defaults to True.
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
             """
             if not read_write:
                 raise ValueError(readonly_error_msg)
             try:
-                result = create_vippool(
+                result = _run_write(dry_run, create_vippool,
                     cluster=cluster,
                     name=name,
                     ip_ranges=ip_ranges,
@@ -1912,6 +2009,7 @@ def start_mcp(
             name: str,
             uid: int,
             local_provider: str = '1',
+            dry_run: bool = False,
         ):
             """
             Create a local user. Users have no tenant field; scope comes from the local provider.
@@ -1921,11 +2019,12 @@ def start_mcp(
                 name: User name. Required.
                 uid: Numeric user id. Required.
                 local_provider: Local provider name or id. Defaults to 1.
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
             """
             if not read_write:
                 raise ValueError(readonly_error_msg)
             try:
-                result = create_user(
+                result = _run_write(dry_run, create_user,
                     cluster=cluster,
                     name=name,
                     uid=uid,
@@ -1948,6 +2047,7 @@ def start_mcp(
             allowed_characters: str = 'LCD',
             nfs_read_write: str = '*',
             s3_read_write: str = '*',
+            dry_run: bool = False,
         ):
             """
             Create a view policy for a tenant.
@@ -1963,11 +2063,12 @@ def start_mcp(
                 allowed_characters: Allowed characters mode. Defaults to LCD.
                 nfs_read_write: Comma-separated NFS RW hosts. Defaults to *.
                 s3_read_write: Comma-separated S3 RW principals. Defaults to *.
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
             """
             if not read_write:
                 raise ValueError(readonly_error_msg)
             try:
-                result = create_viewpolicy(
+                result = _run_write(dry_run, create_viewpolicy,
                     cluster=cluster,
                     name=name,
                     tenant=tenant,
@@ -1990,6 +2091,7 @@ def start_mcp(
             user: str,
             tenant: str = '',
             provider: str = '',
+            dry_run: bool = False,
         ):
             """
             Create a local S3 access key for a user.
@@ -2003,13 +2105,14 @@ def start_mcp(
                 tenant: Tenant name. Optional; defaults to 'default' (noted in the output).
                 provider: Local provider name or id. Optional; when omitted, uses the local
                     provider assigned to the tenant.
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
             Returns:
                 Access key, secret key, and user/tenant/provider details.
             """
             if not read_write:
                 raise ValueError(readonly_error_msg)
             try:
-                result = create_s3_key(
+                result = _run_write(dry_run, create_s3_key,
                     cluster=cluster,
                     user=user,
                     tenant=tenant or None,
@@ -2020,11 +2123,203 @@ def start_mcp(
                 logging.error(f"Error creating S3 key: {e}")
                 raise
 
+        @mcp.tool(name="create_group_vast", description="Create a local VAST group")
+        async def create_group_mcp(
+            cluster: str,
+            name: str,
+            gid: int,
+            tenant: str = '',
+            local_provider: str = '',
+            dry_run: bool = False,
+        ):
+            """
+            Create a local group.
+
+            Args:
+                cluster: Cluster address or name. Required.
+                name: Group name. Required.
+                gid: Numeric group id. Required.
+                tenant: Tenant name. Optional; the group goes to the tenant's local provider.
+                local_provider: Local provider name or id. Optional; overrides tenant. Without
+                    either, provider 1 is used (as create_user_vast does).
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
+            """
+            if not read_write:
+                raise ValueError(readonly_error_msg)
+            try:
+                result = _run_write(dry_run, create_group,
+                    cluster=cluster,
+                    name=name,
+                    gid=gid,
+                    tenant=tenant or None,
+                    local_provider=local_provider or None,
+                )
+                return _make_result(result)
+            except Exception as e:
+                logging.error(f"Error creating group: {e}")
+                raise
+
+        @mcp.tool(name="enable_dataengine_vast", description="Enable DataEngine on a VAST tenant (asynchronous; check with dataengine_status_vast)")
+        async def enable_dataengine_mcp(
+            cluster: str,
+            tenant: str,
+            broker_bucket: str,
+            default_topic: str,
+            dead_letter_topic: str,
+            vip_pools: str = '',
+            dry_run: bool = False,
+        ):
+            """
+            Start DataEngine provisioning on a tenant. Prerequisites (lab procedure): a Kafka-enabled
+            broker view (bucket) in the tenant, and its default and dead-letter topics.
+
+            Args:
+                cluster: Cluster address or name. Required.
+                tenant: Tenant name. Required.
+                broker_bucket: Bucket of the tenant's internal Kafka broker view. Required.
+                default_topic: Default topic name in that broker. Required.
+                dead_letter_topic: Dead-letter topic name in that broker. Required.
+                vip_pools: Optional comma-separated VIP pool names or ids for DataEngine.
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
+            Returns:
+                The provisioning status object (usually in_progress at first).
+            """
+            if not read_write:
+                raise ValueError(readonly_error_msg)
+            try:
+                result = _run_write(dry_run, enable_dataengine,
+                    cluster=cluster,
+                    tenant=tenant,
+                    broker_bucket=broker_bucket,
+                    default_topic=default_topic,
+                    dead_letter_topic=dead_letter_topic,
+                    vip_pools=vip_pools or None,
+                )
+                return _make_result(result)
+            except Exception as e:
+                logging.error(f"Error enabling DataEngine: {e}")
+                raise
+
+        @mcp.tool(name="create_dataengine_mtls_vast", description="Store mTLS client credentials DataEngine uses to reach a Kubernetes cluster's API")
+        async def create_dataengine_mtls_mcp(
+            cluster: str,
+            tenant: str,
+            name: str,
+            ca_b64: str,
+            client_cert_b64: str,
+            client_key_b64: str,
+            dry_run: bool = False,
+        ):
+            """
+            Create DataEngine mTLS credentials. The certificate and key values never appear in logs
+            or results.
+
+            Args:
+                cluster: Cluster address or name. Required.
+                tenant: Tenant name. Required.
+                name: Credentials name. Required.
+                ca_b64: Base64 of the Kubernetes API CA certificate (PEM). Required.
+                client_cert_b64: Base64 of the client certificate (PEM). Required.
+                client_key_b64: Base64 of the client private key (PEM). Required.
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
+            """
+            if not read_write:
+                raise ValueError(readonly_error_msg)
+            from .dataengine_functions import create_dataengine_mtls
+            return _make_result(_run_write(dry_run, create_dataengine_mtls,
+                cluster=cluster, tenant=tenant, name=name, ca_b64=ca_b64,
+                client_cert_b64=client_cert_b64, client_key_b64=client_key_b64,
+            ))
+
+        @mcp.tool(name="register_kubernetes_cluster_vast", description="Register a Kubernetes cluster DataEngine runs functions on")
+        async def register_kubernetes_cluster_mcp(
+            cluster: str,
+            tenant: str,
+            name: str,
+            kube_api_url: str,
+            mtls_name: str,
+            namespaces: str = '',
+            dry_run: bool = False,
+        ):
+            """
+            Register a Kubernetes cluster for DataEngine in a tenant.
+
+            Args:
+                cluster: VAST cluster address or name. Required.
+                tenant: Tenant name. Required.
+                name: Name for the Kubernetes cluster in DataEngine. Required.
+                kube_api_url: Kubernetes API URL including the port, e.g. https://10.0.0.1:6443. Required.
+                mtls_name: Name of the DataEngine mTLS credentials to connect with. Required.
+                namespaces: Comma-separated namespaces DataEngine may use; 'default' is always added
+                    (VMS requires it).
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
+            """
+            if not read_write:
+                raise ValueError(readonly_error_msg)
+            from .dataengine_functions import register_kubernetes_cluster
+            return _make_result(_run_write(dry_run, register_kubernetes_cluster,
+                cluster=cluster, tenant=tenant, name=name, kube_api_url=kube_api_url,
+                mtls_name=mtls_name, namespaces=namespaces or None,
+            ))
+
+        @mcp.tool(name="register_container_registry_vast", description="Register a container registry DataEngine pulls function images from")
+        async def register_container_registry_mcp(
+            cluster: str,
+            tenant: str,
+            name: str,
+            url: str,
+            kubernetes_cluster: str,
+            namespace: str = 'default',
+            dry_run: bool = False,
+        ):
+            """
+            Register a container registry for DataEngine, served by a registered Kubernetes cluster.
+
+            Args:
+                cluster: VAST cluster address or name. Required.
+                tenant: Tenant name. Required.
+                name: Registry name in DataEngine. Required.
+                url: Registry address, e.g. harbor.example.com. Required.
+                kubernetes_cluster: Name of the registered Kubernetes cluster that pulls from it. Required.
+                namespace: Namespace on that cluster. Defaults to default.
+                dry_run: When true, send nothing: return the requests this would send (secrets masked).
+            """
+            if not read_write:
+                raise ValueError(readonly_error_msg)
+            from .dataengine_functions import register_container_registry
+            return _make_result(_run_write(dry_run, register_container_registry,
+                cluster=cluster, tenant=tenant, name=name, url=url,
+                kubernetes_cluster=kubernetes_cluster, namespace=namespace or 'default',
+            ))
+
+        def _register_dataengine_delete(kind: str, label: str) -> None:
+            async def delete_dataengine_mcp(cluster: str, tenant: str, name: str, dry_run: bool = False):
+                if not read_write:
+                    raise ValueError(readonly_error_msg)
+                from .dataengine_functions import delete_dataengine
+                return _make_result(_run_write(dry_run, delete_dataengine, kind,
+                                               cluster=cluster, tenant=tenant, name=name))
+            delete_dataengine_mcp.__doc__ = (
+                f"Delete DataEngine {label} of a tenant by name. Requires --read-write.\n\n"
+                "Args:\n    cluster: Cluster address or name. Required.\n    tenant: Tenant name. Required.\n"
+                f"    name: Name of the {label}. Required.\n"
+                "    dry_run: When true, send nothing: return the requests this would send."
+            )
+            mcp.tool(name=f"delete_dataengine_{kind}_vast",
+                     description=f"Delete DataEngine {label} of a tenant by name")(delete_dataengine_mcp)
+
+        _register_dataengine_delete('kubernetes_clusters', 'Kubernetes cluster registration')
+        _register_dataengine_delete('container_registries', 'container registry registration')
+        _register_dataengine_delete('mtls', 'mTLS credentials')
+
         logging.info(
             "Registered create tools: create_view_vast, create_view_from_template_vast, "
             "create_snapshot_vast, create_clone_vast, create_quota_vast, "
             "create_support_bundle_vast, create_tenant_vast, create_vippool_vast, "
-            "create_user_vast, create_viewpolicy_vast, create_s3_key_vast"
+            "create_user_vast, create_viewpolicy_vast, create_s3_key_vast, "
+            "create_group_vast, enable_dataengine_vast, create_dataengine_mtls_vast, "
+            "register_kubernetes_cluster_vast, register_container_registry_vast, "
+            "delete_dataengine_{kubernetes_clusters,container_registries,mtls}_vast"
         )
     elif CREATE_FUNCTIONS_AVAILABLE:
         logging.info("Skipping create tools (readonly mode; pass --read-write to expose them)")
@@ -2113,14 +2408,15 @@ def start_mcp(
                                 )
 
                         escaped_docstring = description.replace('\\', '\\\\').replace('{', '{{').replace('}', '}}')
-                        func_params = ', '.join(param_defs) if param_defs else ''
+                        param_defs.append("dry_run: bool = False")
+                        func_params = ', '.join(param_defs)
                         func_code = f"""async def {tool_name}_func({func_params}):
     \"\"\"{escaped_docstring}\"\"\"
     if not read_write:
         raise ValueError(delete_readonly_error_msg)
 {chr(10).join(kwargs_build)}
     try:
-        result = delete_dynamic('{command_name}', **kwargs)
+        result = _run_write(dry_run, delete_dynamic, '{command_name}', **kwargs)
         return _make_result(result)
     except Exception as e:
         import logging
@@ -2135,6 +2431,7 @@ def start_mcp(
                             'read_write': read_write,
                             'delete_readonly_error_msg': delete_readonly_error_msg,
                             'delete_dynamic': delete_dynamic,
+                            '_run_write': _run_write,
                         }
                         exec(func_code, exec_namespace)
                         tool_func = exec_namespace[f'{tool_name}_func']

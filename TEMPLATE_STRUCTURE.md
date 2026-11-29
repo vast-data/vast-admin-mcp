@@ -163,6 +163,7 @@ The `list_cmds` section (required) contains all command definitions. Each comman
 - **`create_mcp_tool`** (boolean, default: `true`): If set to `false`, the command will not be registered as a standalone MCP tool. The command can still be used in merged commands and via CLI, but won't appear as a separate MCP tool. This is useful for commands that should only be available as part of merged commands.
 - **`max_rows`** (integer, optional): Maximum number of records returned per cluster after API/client-side filtering and field transformation. This limits the final rows returned to the user for each cluster, not the number of raw API rows fetched.
 - **`time_filter`** (dictionary, optional): Maps time-related arguments to API timestamp range filters. Supports a relative `timeframe` duration or absolute `start_time`/`end_time` values.
+- **`enricher`** (string, optional): Name of a registered Python enricher (`vast_admin_mcp.enrichers`) that runs after API joins / `per_row_endpoints` and before field transformation. Use this when a command needs domain logic that YAML `value`/`jq` cannot express (for example expanding nested arrays into rows, or computing RPO from restore points). The enricher may expand or rewrite the row list and attach computed keys that later YAML fields read.
 
 **Example**:
 ```yaml
@@ -439,7 +440,34 @@ For fields that join data from multiple API endpoints, use the `join_on` propert
 - **`last`**: When multiple items match the join key, use the last matching item
 - **`all`**: When multiple items match the join key, aggregate all matching items. For field access, values are joined with `"\n"` (newline). For example, if a policy has multiple matching views, `views.path` will return `"/view1\n/view2\n/view3"`
 
-### 3. `per_row_endpoints` (Optional)
+### 3. `enricher` (Optional)
+
+Named post-join enricher registered in `vast_admin_mcp.enrichers`.
+
+**Type**: String
+
+**Example**:
+```yaml
+data-protection:
+  api_endpoints:
+    - protectedpaths
+  enricher: data_protection
+  fields:
+    - name: sync_stats
+      field: false
+      hide: true
+      argument:
+        type: bool
+        mandatory: false
+```
+
+The enricher callable signature is:
+
+```python
+def enrich(rows, cli_args, client, cluster, *, whitelist=None) -> list[dict]
+```
+
+### 4. `per_row_endpoints` (Optional)
 
 Defines endpoints that should be called for each row in the base dataset. Useful when data needs to be fetched individually per row.
 
@@ -467,7 +495,7 @@ Per-row endpoint data is accessed using `endpoint.field` syntax:
   convert: AUTO
 ```
 
-### 4. `description` (Required)
+### 5. `description` (Required)
 
 Command description used for MCP context. Supports special placeholders:
 - `{{$arguments}}`: Automatically replaced with formatted argument list

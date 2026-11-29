@@ -49,6 +49,8 @@ api_whitelist:
   - qospolicies
   - protectionpolicies
   - protectedpaths
+  - replicationrestorepoints
+  - replicationstreams
   - alarms
   - events
   - nativereplicationremotetargets
@@ -67,6 +69,8 @@ api_whitelist:
   - activedirectory
   - localproviders
   - users: [post, delete]  # GET + POST + DELETE for create/delete operations (POST also covers users/{id}/access_keys)
+  - groups: [post, delete]  # GET + POST + DELETE for create/delete operations
+  - managers  # GET only: whoami_vast (managers/{id}/ with the caller's own token)
   - s3policies
   - locals3keys: [delete]  # GET + DELETE for S3 access key removal
 
@@ -74,6 +78,9 @@ api_whitelist:
   - login
   - dashboard  # Allows all sub-endpoints like dashboard.status
   - supportbundles: [post]  # GET + POST for create operations
+
+  # DataEngine tenant setup: provisioning, mTLS credentials, Kubernetes clusters, container registries
+  - dataengine: [post, delete]  # Allows all sub-endpoints like dataengine.setup-provisioning
 
 # ============================================================================
 # Variables Section
@@ -483,6 +490,7 @@ list_cmds:
           - tenant_names
       - name: id
         hide: true
+      - name: guid
       - name: vip pools
         field: vippool_names
         jq: join(",")
@@ -1188,13 +1196,14 @@ list_cmds:
         {{$fields}}
 
       {{prefer_tables}}
-  # Data protection command - list data protection paths from VAST cluster(s)
-  data-protection:   
-    # API endpoints to call (first endpoint is the primary data source)
-    api_endpoints: 
+  # Data protection command - stream-centric protected paths (+ optional sync-stats)
+  data-protection:
+    api_endpoints:
     - protectedpaths
+    # Expand each protected path into one row per replication stream; optional
+    # sync_stats fetches restore points for Transfer/RPO/Duration/Sync Stats.
+    enricher: data_protection
 
-    # Selected fields for simplified view 
     fields:
       - <<: *cluster_field
       - name: name
@@ -1205,9 +1214,8 @@ list_cmds:
           aliases:
           - protection name
           - data protection name
+          - ppath
       - <<: *tenant_field
-
-
       - name: path
         field: source_dir
         argument:
@@ -1218,21 +1226,58 @@ list_cmds:
           - path
           - source_path
           - source_path_name
-      - name: peer cluster
-        field: replication_streams
-        jq: .[0].peer_cluster_name
-      - name: target_exported_dir
-        hide: true
-      - name: remote_tenant
-        hide: true
-        jq: .name
-      - name: target tenant:path
-        value: 'f"{remote_tenant}:{target_exported_dir}"'
-
-      - name: role
-        hide: true
+      - name: stream
+        field: stream
+        argument:
+          type: str
+          mandatory: false
+          filter: true
+          client_side_filter: true
+          aliases:
+          - stream name
+          - replication stream
+      - name: peer
+        field: peer_cluster_name
+        argument:
+          type: str
+          mandatory: false
+          filter: true
+          client_side_filter: true
+          aliases:
+          - peer cluster
+          - remote cluster
+      - name: local role
+        field: role
+        argument:
+          type: str
+          mandatory: false
+          filter: true
+          client_side_filter: true
+          aliases:
+          - role
+      - name: remote role
+        field: remote_role
       - name: capabilities
         hide: true
+      - name: capability
+        field: capabilities
+        argument:
+          type: str
+          mandatory: false
+          filter: true
+          client_side_filter: true
+      - name: remote path
+        field: remote_path
+        argument:
+          type: str
+          mandatory: false
+          filter: true
+          client_side_filter: true
+          aliases:
+          - target path
+          - remote tenant path
+      - name: source
+        field: source
       - name: policy
         field: protection_policy_name
         argument:
@@ -1243,11 +1288,26 @@ list_cmds:
           aliases:
           - protection policy
           - protection policy name
-          - protection policy name
       - name: state
       - name: health
-
-
+      - name: enabled
+      - name: streams
+        field: streams
+        argument:
+          type: str
+          mandatory: false
+          filter: true
+          client_side_filter: true
+      - name: stby streams
+        field: stby_streams
+        argument:
+          type: str
+          mandatory: false
+          filter: true
+          client_side_filter: true
+          aliases:
+          - standby streams
+          - stby
       - name: protection type
         value: 'f"local"'
         condition:
@@ -1258,11 +1318,12 @@ list_cmds:
           type: str
           mandatory: false
           filter: true
+          client_side_filter: true
           aliases:
           - type
           - dp
           - protection
-          regex_validation: ^(local|async\/.+|sync\/._|global_access\/.+|async_and_global_access\/.+)$
+          regex_validation: ^(local|async\/.+|sync\/.+|global_access\/.+|async_and_global_access\/.+|cloud_replication)$
       - name: protection type
         value: 'f"async/{lower(role)}"'
         condition:
@@ -1274,34 +1335,73 @@ list_cmds:
         condition:
           field: capabilities
           operator: "=="
-          value: "SYNC_REPLICATION"     
+          value: "SYNC_REPLICATION"
       - name: protection type
         value: 'f"{lower(role)}"'
         condition:
           field: role
           operator: "=="
-          value: "Local"  
+          value: "Local"
       - name: protection type
         value: 'f"global_access/{lower(role)}"'
         condition:
           field: capabilities
           operator: "=="
-          value: "STARED_GLOBAL_NAMESPACE" 
+          value: "SHARED_GLOBAL_NAMESPACE"
       - name: protection type
         value: 'f"async_and_global_access/{lower(role)}"'
         condition:
           field: capabilities
           operator: "=="
-          value: "REPLICATION_AND_GN"              
-      # - name: last restore point
-      #   field: last_snapshot_creation_time
-      #   convert: time_delta
+          value: "REPLICATION_AND_GN"
+      - name: protection type
+        value: 'f"cloud_replication"'
+        condition:
+          field: capabilities
+          operator: "=="
+          value: "CLOUD_REPLICATION"
+      - name: sync_stats
+        field: false
+        hide: true
+        argument:
+          type: bool
+          mandatory: false
+          description: >-
+            REQUIRED true whenever the user asks about RPO, lag, how fresh/current
+            a replica is, how fast or often a DP/replication relationship updates,
+            sync performance, transfer progress, sync duration, or sync interval.
+            Examples that MUST set sync_stats=true: "what is the RPO of /test6",
+            "how fast is this DP updated", "is replication lagging", "sync stats
+            for path X". When true, fetches restore points and fills Transfer,
+            RPO, Duration, Sync interval, and Sync Stats (extra API calls).
+            Leave false only for inventory questions (list paths, peers, roles,
+            health, policy) that do not need lag metrics.
+      - name: transfer
+        field: transfer
+      - name: rpo
+        field: rpo
+      - name: sync interval
+        field: sync_interval
+      - name: duration
+        field: duration
+      - name: sync stats
+        field: sync_stats
     description: |-
-      Use this tool to retrieve a list of data protection paths from VAST cluster(s).
+      Use this tool to retrieve data protection paths from VAST cluster(s).
+      Returns one row per replication stream (multistream / group replication
+      expands to multiple rows). Local-only paths appear as a single row.
+
+      IMPORTANT — sync_stats:
+        Default is inventory-only (no RPO/lag). You MUST pass sync_stats=true
+        when the question involves RPO, lag, freshness, how fast/often a DP
+        relationship is updated, transfer progress, sync duration, or sync
+        performance. Filter with path/name when the user names a path
+        (e.g. path="/test6" and sync_stats=true).
+
       Args:
         {{$arguments}}
       Returns:
-        A list of data protection paths. Each item in the list will be a dictionary containing general information regarding a specific data protection path.
+        A list of stream-centric data protection rows.
       Fields:
         {{$fields}}
 
@@ -1472,6 +1572,37 @@ list_cmds:
         {{$arguments}}
       Returns:
         A list of local providers. Each item in the list will be a dictionary containing general information regarding a specific local provider.
+      Fields:
+        {{$fields}}
+      {{prefer_tables}}
+
+  # Groups command - list local groups from VAST cluster(s)
+  groups:
+    api_endpoints:
+    - groups
+
+    fields:
+      - <<: *cluster_field
+      - name: name
+        argument:
+          type: str
+          mandatory: false
+          filter: true
+          aliases:
+          - group_name
+      - name: id
+        hide: true
+      - name: gid
+      - name: local provider
+        field: local_provider_id
+      - name: sid
+
+    description: |-
+      Use this tool to retrieve a list of local groups from VAST cluster(s).
+      Args:
+        {{$arguments}}
+      Returns:
+        A list of groups with name, gid and local provider id.
       Fields:
         {{$fields}}
       {{prefer_tables}}
@@ -1767,6 +1898,31 @@ delete_cmds:
           mandatory: true
           filter: true
           description: View path to delete.
+
+  groups:
+    api_endpoint: groups
+    description: |-
+      Delete a local group by name. Requires --read-write.
+      {{cluster_warning}}
+      Args:
+        {{$arguments}}
+      Returns:
+        A short confirmation that the group was deleted.
+    fields:
+      - name: cluster
+        argument:
+          type: str
+          mandatory: true
+          description: Target cluster name or address.
+          aliases:
+          - clusters
+      - name: name
+        field: name
+        argument:
+          type: str
+          mandatory: true
+          filter: true
+          description: Group name to delete.
 
   s3_keys:
     api_endpoint: locals3keys

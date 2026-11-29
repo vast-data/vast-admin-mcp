@@ -16,8 +16,9 @@ from .utils import (
     get_size_in_bytes, validate_path, format_simple_datetime, parse_time_duration, get_api_whitelist
 )
 from .client import (
-    create_vast_client, get_id_by_name, resolve_cluster_identifier, call_vast_api
+    create_vast_client, get_id_by_name, resolve_cluster_identifier, call_vast_api, send_write
 )
+from .write_control import dry_run_active
 from .functions import list_dynamic, query_users
 from .template_parser import TemplateParser
 from .config import TEMPLATE_MODIFICATIONS_FILE, get_default_template_path
@@ -475,6 +476,8 @@ def create_view(
     except Exception as e:
         logging.error(f"Failed to create view on {cluster_address}. Error: {e}")
         raise
+    if dry_run_active():
+        return []
     
     try:
         client_paths = get_user_paths(cluster=cluster_address, tenant=tenant, view_path=path)
@@ -805,7 +808,7 @@ def create_clone(
                                 raise ValueError(
                                     f"Access denied: HTTP method 'PATCH' is not allowed for endpoint 'globalsnapstreams'."
                                 )
-                        client.globalsnapstreams[existing_clone['id']].stop.patch()
+                        send_write(client, f"globalsnapstreams.{existing_clone['id']}.stop", 'patch', target=existing_clone)
                     logging.info(f"Deleting existing clone at {destination_path}")
                     if whitelist is not None:
                         allowed_methods = whitelist.get('globalsnapstreams', [])
@@ -813,7 +816,7 @@ def create_clone(
                             raise ValueError(
                                 f"Access denied: HTTP method 'DELETE' is not allowed for endpoint 'globalsnapstreams'."
                             )
-                    client.globalsnapstreams[existing_clone['id']].delete(remove_dir=True)
+                    send_write(client, f"globalsnapstreams.{existing_clone['id']}", 'delete', {'remove_dir': True}, target=existing_clone)
                     refresh_performed = True
         except Exception as e:
             # If getting clones fails, it might not exist, which is fine
@@ -865,7 +868,9 @@ def create_clone(
                     f"Access denied: HTTP method 'POST' is not allowed for endpoint 'snapshots'. "
                     f"Allowed methods: {allowed_methods}"
                 )
-        result = client.snapshots[snapshot_id].clone.post(**payload)
+        result = send_write(client, f'snapshots.{snapshot_id}.clone', 'post', payload)
+        if dry_run_active():
+            return []
 
         # Check if view exists on the view path
         view_info = list_dynamic(
@@ -992,7 +997,7 @@ def create_quota(
                     raise ValueError(
                         f"Access denied: HTTP method 'PATCH' is not allowed for endpoint 'quotas'."
                     )
-            updated = client.quotas[quota_id].patch(**payload)
+            updated = send_write(client, f'quotas.{quota_id}', 'patch', payload, target=existing_quotas[0])
             result = updated[0] if isinstance(updated, list) else updated
         else:
             # Create new quota
@@ -1470,6 +1475,58 @@ def create_user(
     }
 
 
+def create_group(
+    cluster: str,
+    name: str,
+    gid: int,
+    tenant: Optional[str] = None,
+    local_provider: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create a local group.
+
+    The local provider is local_provider (name or id) when given, else the tenant's assigned local
+    provider when tenant is given, else provider 1 (as create_user does).
+    """
+    if not name or not str(name).strip():
+        raise ValueError("name is required for group creation")
+    if gid is None:
+        raise ValueError("gid is required for group creation")
+
+    config = load_config()
+    cluster_address, _, _ = resolve_cluster_identifier(cluster, config)
+    client = create_vast_client(cluster_address)
+    whitelist = get_api_whitelist()
+
+    if (local_provider and str(local_provider).strip()) or (tenant and str(tenant).strip()):
+        provider = _resolve_provider(client, local_provider, str(tenant or '').strip(), whitelist)
+        local_provider_id, provider_label = int(provider['id']), provider.get('name')
+    else:
+        local_provider_id, provider_label = 1, '1'
+
+    payload = {
+        'name': str(name).strip(),
+        'gid': int(gid),
+        'local_provider_id': local_provider_id,
+    }
+    logging.info(f"Creating group name={payload['name']} gid={payload['gid']} on cluster={cluster_address}")
+    created = call_vast_api(
+        client=client,
+        endpoint='groups',
+        method='post',
+        params=payload,
+        whitelist=whitelist,
+    )
+    group = created[0] if created else {}
+    return {
+        'Cluster': cluster_address,
+        'ID': group.get('id'),
+        'Name': group.get('name', payload['name']),
+        'GID': group.get('gid', payload['gid']),
+        'Local Provider': provider_label,
+        'Local Provider ID': group.get('local_provider_id', local_provider_id),
+    }
+
+
 def create_viewpolicy(
     cluster: str,
     name: str,
@@ -1650,7 +1707,7 @@ def create_s3_key(
         f"provider={provider_name} on cluster={cluster_address}"
     )
     try:
-        created = client.users[user_id].access_keys.post(tenant_id=tenant_id)
+        created = send_write(client, f'users.{user_id}.access_keys', 'post', {'tenant_id': tenant_id}, target=user_obj)
     except Exception as e:
         logging.error(f"Failed to create S3 key for user '{user_name}': {e}")
         raise

@@ -181,6 +181,12 @@ def _patch_vast_client_request():
         if r.status not in SUCCESS_CODES:
             if isinstance(self, BearerVASTClient) and is_token_rejection(r.status, r.data):
                 # Per-request token refused: say so, instead of a failure callers may turn into an empty list.
+                sign_in_url = sign_in_url_from_request()
+                if sign_in_url:
+                    raise PerRequestTokenRejected(
+                        f"VAST refused your token for {self._address} (HTTP {r.status}): "
+                        f"it expired or was revoked; sign in again at {sign_in_url} and retry"
+                    )
                 raise PerRequestTokenRejected(
                     f"VAST refused your token for {self._address} (HTTP {r.status}): it expired or was revoked; get a new one"
                 )
@@ -214,6 +220,7 @@ from .request_auth import (
     is_token_rejection,
     log_per_request_client,
     require_bearer_token,
+    sign_in_url_from_request,
     token_fingerprint,
     uses_per_request_auth,
 )
@@ -603,7 +610,8 @@ def call_vast_api(
     method: str = 'get',
     params: Optional[Dict[str, Any]] = None,
     tenant_id: Optional[str] = None,
-    whitelist: Optional[Dict[str, List[str]]] = None
+    whitelist: Optional[Dict[str, List[str]]] = None,
+    target: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Unified function to call VAST API endpoints with whitelist validation.
     
@@ -624,6 +632,11 @@ def call_vast_api(
         whitelist: Optional whitelist dict. If None, no validation is performed.
                    Format: {endpoint: [allowed_methods]}, defaults to ['get'] if endpoint listed without methods
                    Empty dict = deny all (restrictive default)
+        target: For writes, the existing or parent object being changed (used by the write guard
+                to check its name, e.g. the user for users/{id}/access_keys).
+
+    Non-GET calls go through write_control.before_write: the guard may refuse them, and in a dry
+    run they are recorded instead of sent (the call then returns [{}]).
     
     Returns:
         List of result dictionaries (normalized from paginated responses)
@@ -778,11 +791,16 @@ def call_vast_api(
         
         all_results = []
         page = 1
+        cursor = None
+        seen_cursors = set()
         
         while True:
             # Prepare parameters for this page
             current_params = request_params.copy()
-            current_params['page'] = page
+            if cursor is None:
+                current_params['page'] = page
+            else:
+                current_params['cursor'] = cursor
             
             # Build query string for logging
             query_string = _build_query_string(current_params, tenant_id)
@@ -811,6 +829,16 @@ def call_vast_api(
                     if result.get('next') is None or len(page_results) == 0:
                         break
                     page += 1
+                elif 'data' in result and 'pagination' in result:
+                    # DataEngine endpoints: {"pagination": {"next_cursor": ...}, "data": [...]},
+                    # ending with an empty page
+                    page_results = result.get('data') or []
+                    all_results.extend(page_results)
+                    next_cursor = (result.get('pagination') or {}).get('next_cursor')
+                    if not page_results or not next_cursor or next_cursor in seen_cursors:
+                        break
+                    seen_cursors.add(next_cursor)
+                    cursor = next_cursor
                 else:
                     # Single object response
                     all_results.append(result)
@@ -839,6 +867,11 @@ def call_vast_api(
             error_msg = f"HTTP method '{method.upper()}' not supported for endpoint '{endpoint}'"
             logging.error(error_msg)
             raise ValueError(error_msg)
+
+        from .write_control import before_write
+        body = dict(request_params, tenant_id=tenant_id) if tenant_id else dict(request_params)
+        if not before_write(client, endpoint, method, body, target=target):
+            return [{}]
         
         # Make API call
         try:
@@ -860,6 +893,28 @@ def call_vast_api(
             return result
         else:
             return [result] if result is not None else []
+
+
+def send_write(
+    client: VASTClient,
+    endpoint: str,
+    method: str,
+    params: Optional[Dict[str, Any]] = None,
+    target: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Send one write to a path call_vast_api can't express (e.g. 'snapshots.12.clone', 'views.7' DELETE).
+
+    Callers do their own whitelist checks. The guard and dry run apply as in call_vast_api; in a
+    dry run nothing is sent and {} is returned.
+    """
+    from .write_control import before_write
+    params = dict(params or {})
+    if not before_write(client, endpoint, method, params, target=target):
+        return {}
+    endpoint_obj = client
+    for part in endpoint.split('.'):
+        endpoint_obj = endpoint_obj[int(part)] if part.isdigit() else getattr(endpoint_obj, part)
+    return getattr(endpoint_obj, method.lower())(**params)
 
 
 # Get object id by name

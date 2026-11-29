@@ -84,6 +84,23 @@ class CommandExecutor:
         per_row_endpoints = self.template_parser.get_per_row_endpoints(command_name)
         if per_row_endpoints:
             joined_data = self._execute_per_row_endpoints(command_name, joined_data, cli_args)
+
+        # 4.6. Optional named enricher (may expand rows / attach computed columns)
+        enricher_name = self.template_parser.get_enricher(command_name)
+        if enricher_name:
+            from .enrichers import get_enricher
+            enricher = get_enricher(enricher_name)
+            if enricher is None:
+                raise ValueError(
+                    f"Unknown enricher '{enricher_name}' for command '{command_name}'"
+                )
+            joined_data = enricher(
+                joined_data,
+                cli_args,
+                self.client,
+                self.cluster,
+                whitelist=self.template_parser.get_api_whitelist(),
+            )
         
         # 5. Apply ordering (BEFORE transformation to sort by raw numeric values)
         # Ordering now comes from CLI args, not YAML template

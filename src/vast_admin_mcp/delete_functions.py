@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional
 
-from .client import call_vast_api, create_vast_client, resolve_cluster_identifier
+from .client import call_vast_api, create_vast_client, resolve_cluster_identifier, send_write
 from .config import TEMPLATE_MODIFICATIONS_FILE, get_default_template_path, load_config
 from .template_parser import TemplateParser
 from .utils import get_api_whitelist, parse_filter_value
@@ -119,8 +119,7 @@ def delete_dynamic(command_name: str, **kwargs) -> str:
     )
 
     try:
-        endpoint_obj = getattr(client, endpoint)
-        endpoint_obj[object_id].delete()
+        send_write(client, f"{endpoint}.{object_id}", 'delete', target=obj)
     except Exception as e:
         logging.error(f"Failed to delete {command_name} id={object_id} on {cluster_address}: {e}")
         raise

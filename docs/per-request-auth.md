@@ -17,7 +17,7 @@ By default every caller uses the credentials stored for a cluster in `config.jso
 - The cluster entry stores no username, password, or token.
 - `cluster_name` is required (the server never logs in to look the name up).
 
-## Request header
+## Request headers
 
 Each MCP HTTP request carries the caller's VMS access token:
 
@@ -27,6 +27,16 @@ X-VAST-Bearer: cluster1=<access token>, cluster2=<access token>
 
 - Keys are a cluster's `cluster_name` or address (case-insensitive).
 - The gateway obtains the token with `POST https://<vms>/api/token/` (username/password; AD users work) and refreshes with `/api/token/refresh/`.
+
+Optionally, the gateway can also send the sign-in / reconnect URL for that deployment:
+
+```
+X-VAST-Sign-In-URL: https://portal.example.com/developers?tab=mcp
+```
+
+- When present and valid (`https://`, no embedded credentials or whitespace/control characters, max 512 chars), missing-token and expired/revoked-token errors instruct the caller to sign in at that URL and retry instead of referring to `X-VAST-Bearer`.
+- Set `VAST_ADMIN_MCP_SIGN_IN_URL_HOSTS` to a comma-separated list of allowed hostnames (e.g. `portal.example.com,broker.example.com`) to ignore links pointing elsewhere. Unlisted or invalid URLs fall back to the default error text.
+- Gateways should strip any client-supplied `X-VAST-Sign-In-URL` before setting their own.
 
 ## Behavior
 

@@ -719,6 +719,21 @@ class TemplateParser:
                         # Validate query format: key=value or key=$field_name
                         if '=' not in query_item:
                             raise ValueError(f"{query_item_path}: InvalidValue - Must be in format 'key=value' or 'key=$field_name'")
+
+            # Validate enricher if present (optional named post-join enricher)
+            if 'enricher' in template:
+                enricher_path = f"{base_path}.enricher"
+                enricher_name = template['enricher']
+                if not isinstance(enricher_name, str) or not enricher_name.strip():
+                    raise ValueError(
+                        f"{enricher_path}: InvalidValue - Must be a non-empty string"
+                    )
+                from .enrichers import get_enricher
+                if get_enricher(enricher_name.strip()) is None:
+                    raise ValueError(
+                        f"{enricher_path}: InvalidValue - Unknown enricher "
+                        f"'{enricher_name}'. Register it in vast_admin_mcp.enrichers"
+                    )
         
         # Validate merged_list_cmds section if present
         if self.merged_commands:
@@ -936,6 +951,16 @@ class TemplateParser:
         if not template:
             return []
         return template.get('per_row_endpoints', [])
+
+    def get_enricher(self, command_name: str) -> Optional[str]:
+        """Return optional named enricher for a command, or None."""
+        template = self.get_template(command_name)
+        if not template:
+            return None
+        name = template.get('enricher')
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+        return None
     
     def get_fields(self, command_name: str) -> List[Dict]:
         """Get output fields configuration"""

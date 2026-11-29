@@ -18,10 +18,15 @@ obtained by the gateway in front of this server; the gateway refreshes it with `
 
 import hashlib
 import logging
-from typing import Any, Dict, Optional
+import os
+from typing import Any, Dict, Iterable, Optional
+from urllib.parse import urlsplit
 
 PER_REQUEST_AUTH_METHOD = "per_request"
 BEARER_HEADER = "x-vast-bearer"
+SIGN_IN_URL_HEADER = "x-vast-sign-in-url"
+SIGN_IN_URL_HOSTS_ENV = "VAST_ADMIN_MCP_SIGN_IN_URL_HOSTS"
+MAX_SIGN_IN_URL_LENGTH = 512
 
 
 class PerRequestAuthRequired(ValueError):
@@ -87,10 +92,55 @@ def bearer_token_for(cluster_address: str, cluster_info: Dict[str, Any]) -> Opti
     return None
 
 
+def _allowed_sign_in_hosts(allowed_hosts: Optional[Iterable[str]] = None) -> set[str]:
+    if allowed_hosts is None:
+        raw = os.environ.get(SIGN_IN_URL_HOSTS_ENV, "")
+        allowed_hosts = raw.split(",")
+    return {h.strip().lower() for h in allowed_hosts if h and h.strip()}
+
+
+def parse_sign_in_url(
+    value: Optional[str],
+    allowed_hosts: Optional[Iterable[str]] = None,
+) -> Optional[str]:
+    """Validate a gateway-supplied sign-in URL (https only, no credentials/control chars, optional host allow-list)."""
+    if not value:
+        return None
+    url = value.strip()
+    if not url or len(url) > MAX_SIGN_IN_URL_LENGTH:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in url):
+        return None
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port  # raises ValueError on invalid port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    hosts = _allowed_sign_in_hosts(allowed_hosts)
+    if hosts and parsed.hostname.lower() not in hosts:
+        return None
+    return url
+
+
+def sign_in_url_from_request() -> Optional[str]:
+    """Return the validated sign-in URL from the current MCP HTTP request, or None."""
+    return parse_sign_in_url(_request_headers().get(SIGN_IN_URL_HEADER))
+
+
 def require_bearer_token(cluster_address: str, cluster_info: Dict[str, Any]) -> str:
     token = bearer_token_for(cluster_address, cluster_info)
     if not token:
         name = cluster_info.get("cluster_name") or cluster_address
+        sign_in_url = sign_in_url_from_request()
+        if sign_in_url:
+            raise PerRequestAuthRequired(
+                f"Cluster {name} uses per-user VAST credentials: this request has no VAST token for it. "
+                f"Sign in to VAST at {sign_in_url} and retry."
+            )
         raise PerRequestAuthRequired(
             f"Cluster {name} uses per-user VAST credentials: this request has no VAST token for it "
             f"(header X-VAST-Bearer: {name}=<VMS access token>)"
