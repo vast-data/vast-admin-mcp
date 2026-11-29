@@ -1,6 +1,6 @@
 ---
 name: vast-admin-mcp
-description: Use VAST Admin MCP tools to inspect, monitor, and manage VAST Data clusters, tenants, views, volumes, quotas, snapshots, alerts, protection, users, performance, dataflow, support bundles, and optional read-write create operations. Use when the user asks about VAST clusters, VMS, storage administration, capacity, performance, views, quotas, snapshots, data protection, support bundles, or configuring/running vast-admin-mcp.
+description: Use VAST Admin MCP tools to inspect, monitor, and manage VAST Data clusters, tenants, views, volumes, quotas, snapshots, alerts, protection, users, performance, dataflow, support bundles, and optional read-write create operations. Use when the user asks about VAST clusters, VMS, storage administration, capacity, performance, views, quotas, snapshots, data protection, support bundles, moving VMS to another cnode, or configuring/running vast-admin-mcp.
 ---
 
 # VAST Admin MCP
@@ -151,6 +151,10 @@ Template environment overrides:
 - `VAST_ADMIN_MCP_VIEW_TEMPLATE_FILE`
 
 HTTP authentication uses `VAST_ADMIN_MCP_AUTH_TOKEN` for bearer token mode.
+
+## Move VMS to another cnode
+
+Read [move-vms.md](move-vms.md) when VMS has to move, or when HTTPS to the management VIP hangs and `/tmp/vms.sock` is full. The move command is `vms modify --preferred-cnode-ids`. The API recovery on the same cnode is `sudo docker exec vast_vms vman restart`. That file is the RTP-4 procedure from 2026-11-29.
 
 ## Response Style
 
