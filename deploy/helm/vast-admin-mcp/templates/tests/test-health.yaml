@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "vast-admin-mcp.fullname" . }}-test-health
+  labels:
+    {{- include "vast-admin-mcp.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: health
+      image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+      command:
+        - python
+        - -c
+        - |
+          import ssl, urllib.request
+          ctx = ssl._create_unverified_context()
+          url = "{{ include "vast-admin-mcp.scheme" . | lower }}://{{ include "vast-admin-mcp.fullname" . }}:{{ .Values.service.port }}/health"
+          body = urllib.request.urlopen(url, timeout=10, context=ctx).read().decode()
+          print(body)
+          assert '"healthy"' in body
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}

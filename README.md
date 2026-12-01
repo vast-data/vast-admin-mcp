@@ -324,7 +324,13 @@ Details: [deploy/systemd/README.md](deploy/systemd/README.md).
 
 ### Kubernetes / OpenShift
 
-Manifests in [`deploy/kubernetes/`](deploy/kubernetes/). Guide: [deploy/kubernetes/README.md](deploy/kubernetes/README.md).
+Helm chart in [`deploy/helm/vast-admin-mcp/`](deploy/helm/vast-admin-mcp/), with a full guide in its [README](deploy/helm/vast-admin-mcp/README.md):
+
+```bash
+helm install vast-admin-mcp deploy/helm/vast-admin-mcp -n vast-admin-mcp --create-namespace -f my-values.yaml
+```
+
+Or plain manifests in [`deploy/kubernetes/`](deploy/kubernetes/). Guide: [deploy/kubernetes/README.md](deploy/kubernetes/README.md).
 
 ```bash
 kubectl create namespace vast-admin-mcp

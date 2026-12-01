@@ -1,0 +1,23 @@
+vast-admin-mcp {{ .Values.image.tag | default .Chart.AppVersion }} is installed in {{ if .Values.readWrite }}read-write{{ else }}read-only{{ end }} mode.
+
+MCP endpoint inside the cluster:
+  {{ include "vast-admin-mcp.scheme" . | lower }}://{{ include "vast-admin-mcp.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}{{ .Values.path }}
+{{- if .Values.ingress.enabled }}{{ range .Values.ingress.hosts }}
+  https://{{ .host }}{{ $.Values.path }}   (Ingress)
+{{- end }}{{ end }}
+{{- if .Values.httpRoute.enabled }}{{ range .Values.httpRoute.hostnames }}
+  https://{{ . }}{{ $.Values.path }}   (HTTPRoute)
+{{- end }}{{ end }}
+
+Check it:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "vast-admin-mcp.fullname" . }} 8000:{{ .Values.service.port }}
+  curl {{ if .Values.tls.enabled }}-k https{{ else }}http{{ end }}://127.0.0.1:8000/health
+{{- if eq .Values.auth.type "bearer" }}
+
+Clients send "Authorization: Bearer <token>". Read the token with:
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "vast-admin-mcp.authSecretName" . }} -o jsonpath='{.data.{{ include "vast-admin-mcp.authSecretKey" . }}}' | base64 -d
+{{- else if eq .Values.auth.type "none" }}
+
+WARNING: auth.type is none. Anyone who can reach the Service can call the tools with the
+configured VAST credentials. Use this only behind a gateway that authenticates its users.
+{{- end }}

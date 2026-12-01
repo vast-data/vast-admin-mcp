@@ -1,0 +1,139 @@
+{{- $home := "/var/lib/vast-admin-mcp" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "vast-admin-mcp.fullname" . }}
+  labels:
+    {{- include "vast-admin-mcp.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "vast-admin-mcp.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "vast-admin-mcp.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "vast-admin-mcp.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.rbac.secretReader.enabled }}
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: server
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The server keeps its state under $HOME/.vast-admin-mcp, so the config is copied there
+          # from the read-only ConfigMap before start.
+          command: ["/bin/sh", "-c"]
+          args:
+            - >-
+              mkdir -p "$HOME/.vast-admin-mcp" &&
+              cp /etc/vast-admin-mcp/config.json "$HOME/.vast-admin-mcp/config.json" &&
+              exec vast-admin-mcp mcp --transport http --host 0.0.0.0
+              --port {{ .Values.port }} --path {{ .Values.path | quote }}
+              {{- if .Values.readWrite }} --read-write{{ end }}
+              {{- if .Values.debug }} --debug{{ end }}
+              {{- if .Values.tls.enabled }} --ssl-cert /etc/vast-admin-mcp-tls/tls.crt --ssl-key /etc/vast-admin-mcp-tls/tls.key{{ end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.port }}
+              protocol: TCP
+          env:
+            - {name: HOME, value: {{ $home | quote }}}
+            - {name: PYTHONUNBUFFERED, value: "1"}
+            - {name: MPLCONFIGDIR, value: "/tmp/matplotlib"}
+            # No call to pypi.org at start (fastmcp banner update check); works in air-gapped clusters.
+            - {name: FASTMCP_CHECK_FOR_UPDATES, value: "off"}
+            {{- if eq .Values.auth.type "bearer" }}
+            - name: VAST_ADMIN_MCP_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "vast-admin-mcp.authSecretName" . }}
+                  key: {{ include "vast-admin-mcp.authSecretKey" . }}
+            {{- end }}
+            {{- with .Values.graphs.publicBaseUrl }}
+            - {name: VAST_ADMIN_MCP_PUBLIC_BASE_URL, value: {{ . | quote }}}
+            {{- end }}
+            {{- with .Values.signInUrlHosts }}
+            - {name: VAST_ADMIN_MCP_SIGN_IN_URL_HOSTS, value: {{ join "," . | quote }}}
+            {{- end }}
+            {{- if .Values.templates.listModifications }}
+            - {name: VAST_ADMIN_MCP_TEMPLATE_MODIFICATIONS_FILE, value: /etc/vast-admin-mcp/mcp_list_template_modifications.yaml}
+            {{- end }}
+            {{- if .Values.templates.viewTemplates }}
+            - {name: VAST_ADMIN_MCP_VIEW_TEMPLATE_FILE, value: /etc/vast-admin-mcp/view_templates.json}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- $creds := include "vast-admin-mcp.credentialsSecretName" . }}
+          {{- if or $creds .Values.extraEnvFrom }}
+          envFrom:
+            {{- if $creds }}
+            - secretRef: {name: {{ $creds }}}
+            {{- end }}
+            {{- with .Values.extraEnvFrom }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          readinessProbe:
+            httpGet: {path: /health, port: http, scheme: {{ include "vast-admin-mcp.scheme" . }}}
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
+          livenessProbe:
+            httpGet: {path: /health, port: http, scheme: {{ include "vast-admin-mcp.scheme" . }}}
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/vast-admin-mcp, readOnly: true}
+            - {name: home, mountPath: {{ $home }}}
+            - {name: tmp, mountPath: /tmp}
+            {{- if .Values.tls.enabled }}
+            - {name: tls, mountPath: /etc/vast-admin-mcp-tls, readOnly: true}
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap: {name: {{ include "vast-admin-mcp.fullname" . }}}
+        - name: home
+          emptyDir: {sizeLimit: {{ .Values.homeSizeLimit }}}
+        - name: tmp
+          emptyDir: {sizeLimit: 128Mi}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ required "tls.secretName: required when tls.enabled is true" .Values.tls.secretName }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

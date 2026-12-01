@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Helm chart** -- `deploy/helm/vast-admin-mcp` deploys the server from the published image: `config.json` from values with `env:`/`k8s:` secret references, bearer token generated on first install (or from an existing Secret), OAuth or no client auth, per-user (`per_request`) clusters with `VAST_ADMIN_MCP_SIGN_IN_URL_HOSTS`, read-write switch, Ingress or Gateway API `HTTPRoute`, NetworkPolicy, in-pod HTTPS, list/view template overrides and a `helm test` health check. The pod runs as non-root with a read-only root filesystem. Guide: [deploy/helm/vast-admin-mcp/README.md](deploy/helm/vast-admin-mcp/README.md).
+
 ## [0.2.9] - 2026-11-23
 
 ### Added
