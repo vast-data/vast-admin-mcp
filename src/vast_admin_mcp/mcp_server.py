@@ -716,14 +716,16 @@ def start_mcp(
             logging.error(f"Error listing monitors: {e}")
             raise
 
-    @mcp.tool(name="list_performance_graph_vast", description="Generate a time-series performance graph using a predefined monitor and return the image resource URI. IMPORTANT: You MUST display the graph image to the user using the resource_uri - do not just show the URL text.")
+    @mcp.tool(name="list_performance_graph_vast", description="Retrieve time-series performance metrics and optional PNG graph using a predefined monitor. Use format='json' for structured time-series points without generating a PNG, or format='png' (default) to also return an image resource URI.")
     async def list_performance_graph_mcp(
         monitor_name: str,
         cluster: str,
         timeframe: Optional[str] = None,
         instances: str = '',
         object_name: str = '',
-        format: str = 'png'
+        format: str = 'png',
+        include_series: bool = True,
+        max_points: int = 30,
     ):
         """
         Generate a time-series performance graph using a predefined VAST monitor.
@@ -748,19 +750,19 @@ def start_mcp(
                               Use view name, NOT view path. Example: "tenant1:view1,tenant2:view2".
                             - Leave empty string to get metrics for all instances.
             object_name (str): Optional object type for validation. If provided, validates that monitor's object_type matches.
-            format (str): Image format. Currently only "png" is supported. Defaults to "png".
+            format (str): Output format: "png" (default, generates PNG image + statistics + compact series) or "json" (skips PNG generation and returns statistics + compact time-series points only).
+            include_series (bool): Include downsampled timestamped series points in the response (defaults to True; always True when format="json").
+            max_points (int): Maximum points per metric series when downsampling (clamped to 2..200, defaults to 30).
 
         Returns:
             Dictionary containing:
-            - resource_uri: URI to access the graph image (file:// URI) - USE THIS TO DISPLAY THE IMAGE TO THE USER
-            - file_path: Absolute file path to the graph image (for reference only)
+            - resource_uri: URI to access the graph image (file:// or http(s):// URI; present when format="png")
+            - file_path: Absolute file path to the graph image (present when format="png")
             - monitor_name: The monitor name that was used
             - timeframe: The timeframe used
             - instances: List of instance names that were plotted
-            - statistics: Dictionary containing performance statistics:
-              - instances: Optional list of per-instance statistics (only present when specific instances were queried).
-                Each entry contains instance_name and metrics list with min, avg, p95, max, trimmed_mean, unit for each metric.
-              - summary: Always present, contains aggregated statistics across all instances with same structure as instances metrics.
+            - statistics: Dictionary containing performance statistics (min/avg/p95/max per metric)
+            - series: Downsampled time-series points (max_points, summary.metrics[].points[{ts, value}], and per-instance series when multiple instances exist)
             
         Examples:
             - Get graph for "Cluster SMB IOPS" monitor: monitor_name="Cluster SMB IOPS", cluster="vast3115-var"
@@ -774,9 +776,11 @@ def start_mcp(
                 timeframe=timeframe,
                 instances=instances or None,
                 object_name=object_name or None,
-                format=format or 'png'
+                format=format or 'png',
+                include_series=include_series,
+                max_points=max_points,
             )
-            if transport != "stdio":
+            if transport != "stdio" and graph_data.get("file_path"):
                 graph_data = _add_http_graph_link(
                     graph_data,
                     host=host,
