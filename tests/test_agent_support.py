@@ -24,6 +24,7 @@ ADDRESS = 'vms.example'
 PER_REQUEST = {'cluster': ADDRESS, 'auth_method': 'per_request'}
 WHITELIST = {
     'tenants': ['get', 'post'], 'views': ['get', 'post', 'delete'], 'vippools': ['get', 'post', 'delete'],
+    'viewpolicies': ['get', 'post', 'delete'], 'topics': ['get', 'post', 'delete'],
     'managers': ['get'], 'groups': ['get', 'post', 'delete'], 'dataengine': ['get', 'post', 'delete'],
     'qospolicies': ['get', 'post'], 'localproviders': ['get'], 'users': ['get', 'post', 'delete'],
 }
@@ -408,14 +409,136 @@ class TestCreateGroup(VmsTestCase):
         self.assertEqual(result['Local Provider'], 'lp-sandbox')
 
 
+class TestDataEngineTenantSetupParams(VmsTestCase):
+    def _patch_create(self, create_functions):
+        return (
+            patch.object(create_functions, 'load_config', return_value={'clusters': []}),
+            patch.object(create_functions, 'resolve_cluster_identifier', return_value=(ADDRESS, PER_REQUEST, None)),
+            patch.object(create_functions, 'create_vast_client', return_value=bearer_client()),
+            patch.object(create_functions, 'get_api_whitelist', return_value=WHITELIST),
+        )
+
+    def test_create_tenant_with_local_provider_and_app_group(self):
+        from vast_admin_mcp import create_functions
+        p1, p2, p3, p4 = self._patch_create(create_functions)
+        with p1, p2, p3, p4, dry_run() as recorded:
+            res = create_functions.create_tenant(
+                ADDRESS, 'de-lab', local_provider='1', application_users_group_name='de-lab-group'
+            )
+        self.assertEqual(recorded, [{
+            'method': 'POST',
+            'path': '/api/latest/tenants/',
+            'body': {
+                'name': 'de-lab',
+                'local_provider_id': 1,
+                'application_users_group_name': 'de-lab-group',
+            },
+        }])
+        self.assertEqual(res['Application Users Group'], 'de-lab-group')
+        self.assertEqual(res['Local Provider ID'], 1)
+
+    def test_create_user_with_gids_and_bucket_permissions(self):
+        from vast_admin_mcp import create_functions
+        p1, p2, p3, p4 = self._patch_create(create_functions)
+        with p1, p2, p3, p4, dry_run() as recorded:
+            res = create_functions.create_user(
+                ADDRESS, 'de-lab-user', 123456, local_provider='1',
+                gids='854321', leading_gid=854321,
+                allow_create_bucket=True, allow_delete_bucket=True,
+            )
+        self.assertEqual(recorded, [{
+            'method': 'POST',
+            'path': '/api/latest/users/',
+            'body': {
+                'name': 'de-lab-user',
+                'uid': 123456,
+                'local_provider_id': 1,
+                'gids': [854321],
+                'leading_gid': 854321,
+                'allow_create_bucket': True,
+                'allow_delete_bucket': True,
+            },
+        }])
+        self.assertEqual(res['GIDs'], [854321])
+
+    def test_create_vippool_with_domain_name(self):
+        from vast_admin_mcp import create_functions
+        self.vms.routes[('GET', '/tenants/')] = {'results': [{'id': 20, 'name': 'de-lab'}], 'next': None}
+        p1, p2, p3, p4 = self._patch_create(create_functions)
+        with p1, p2, p3, p4, dry_run() as recorded:
+            create_functions.create_vippool(
+                ADDRESS, 'de-lab-pool', '172.200.205.13-172.200.205.18',
+                tenant='de-lab', domain_name='de-lab-vippool',
+            )
+        self.assertEqual(recorded[0]['body']['domain_name'], 'de-lab-vippool')
+        self.assertEqual(recorded[0]['body']['tenant_id'], 20)
+
+    def test_create_viewpolicy_with_s3_visibility_groups(self):
+        from vast_admin_mcp import create_functions
+        self.vms.routes[('GET', '/tenants/')] = {'results': [{'id': 20, 'name': 'de-lab'}], 'next': None}
+        p1, p2, p3, p4 = self._patch_create(create_functions)
+        with p1, p2, p3, p4, dry_run() as recorded:
+            create_functions.create_viewpolicy(
+                ADDRESS, 'de-lab-s3-policy', tenant='de-lab',
+                s3_visibility_groups='de-lab-group',
+            )
+        self.assertEqual(recorded[0]['body']['s3_visibility_groups'], ['de-lab-group'])
+
+    def test_create_view_with_kafka_unencrypted_flags(self):
+        from vast_admin_mcp import create_functions
+        self.vms.routes[('GET', '/tenants/')] = {'results': [{'id': 20, 'name': 'de-lab'}], 'next': None}
+        self.vms.routes[('GET', '/viewpolicies/')] = {'results': [{'id': 122, 'name': 'de-lab-s3-policy'}], 'next': None}
+        self.vms.routes[('GET', '/vippools/')] = {'results': [{'id': 26, 'name': 'de-lab-pool'}], 'next': None}
+        p1, p2, p3, p4 = self._patch_create(create_functions)
+        with p1, p2, p3, p4, dry_run() as recorded:
+            create_functions.create_view(
+                ADDRESS, tenant='de-lab', path='/de-lab-broker',
+                protocols='S3,DATABASE,KAFKA', bucket='de-lab-broker',
+                bucket_owner='de-lab-user', policy='de-lab-s3-policy',
+                kafka_vip_pools='de-lab-pool', name='de-lab-broker',
+                is_kafka_unencrypted_conn_allowed=True,
+                kafka_unencrypted_auth_mechanism='NONE',
+                kafka_is_authorization_required=False,
+            )
+        body = recorded[0]['body']
+        self.assertEqual(body['protocols'], ['S3', 'DATABASE', 'KAFKA'])
+        self.assertEqual(body['kafka_vip_pools'], [26])
+        self.assertTrue(body['is_kafka_unencrypted_conn_allowed'])
+        self.assertEqual(body['kafka_unencrypted_auth_mechanism'], 'NONE')
+        self.assertFalse(body['kafka_is_authorization_required'])
+
+    def test_list_and_create_topic(self):
+        from vast_admin_mcp import dataengine_functions as de
+        self.vms.routes[('GET', '/tenants/')] = {'results': [{'id': 20, 'name': 'de-lab', 'guid': 'tg-20'}], 'next': None}
+        self.vms.routes[('GET', '/topics/')] = {'results': [{'name': 'de-main', 'database_name': 'de-lab-broker'}], 'next': None}
+        with patch.object(de, '_connect', return_value=(ADDRESS, PER_REQUEST, bearer_client(), WHITELIST)):
+            rows = de.list_topics(ADDRESS, 'de-lab', database_name='de-lab-broker')
+            self.assertEqual(rows, [{'name': 'de-main', 'database_name': 'de-lab-broker'}])
+            with dry_run() as recorded:
+                res = de.create_topic(ADDRESS, 'de-lab', 'de-lab-broker', 'de-main', topic_partitions=4, retention_ms=21600000)
+        self.assertEqual(recorded, [{
+            'method': 'POST',
+            'path': '/api/latest/topics/',
+            'body': {
+                'tenant_id': 20,
+                'database_name': 'de-lab-broker',
+                'name': 'de-main',
+                'topic_partitions': 4,
+                'retention_ms': 21600000,
+            },
+        }])
+        self.assertEqual(res['Partitions'], 4)
+
+
 # --- MCP registration -----------------------------------------------------------------------------
 
 NEW_READ_TOOLS = {'whoami_vast', 'dataengine_status_vast', 'list_dataengine_kubernetes_clusters_vast',
-                  'list_dataengine_container_registries_vast', 'list_dataengine_mtls_vast', 'list_groups_vast'}
+                  'list_dataengine_container_registries_vast', 'list_dataengine_mtls_vast', 'list_groups_vast',
+                  'list_topics_vast'}
 NEW_WRITE_TOOLS = {'create_group_vast', 'delete_groups_vast', 'enable_dataengine_vast', 'create_dataengine_mtls_vast',
                    'register_kubernetes_cluster_vast', 'register_container_registry_vast',
                    'delete_dataengine_kubernetes_clusters_vast', 'delete_dataengine_container_registries_vast',
-                   'delete_dataengine_mtls_vast'}
+                   'delete_dataengine_mtls_vast', 'create_topic_vast'}
 
 
 class TestRegistration(unittest.TestCase):

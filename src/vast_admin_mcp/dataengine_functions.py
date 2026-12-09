@@ -231,3 +231,57 @@ def delete_dataengine(kind: str, cluster: str, tenant: str, name: str) -> str:
     obj = _one_by_name(_list_kind(client, kind, _require_guid(t), whitelist), str(name or '').strip(), label)
     send_write(client, f"dataengine.{DATAENGINE_KINDS[kind]}.{obj['guid']}", 'delete', target=obj)
     return f"Deleted DataEngine {label} {obj['name']} (guid={obj['guid']}) on cluster={cluster_address}"
+
+
+def list_topics(cluster: str, tenant: str, database_name: Optional[str] = None) -> List[Dict[str, Any]]:
+    """List Kafka / Event Broker topics in a tenant (optionally filtered by database_name / broker bucket)."""
+    cluster_address, cluster_info, client, whitelist = _connect(cluster)
+    t = resolve_tenant(client, cluster_address, cluster_info, tenant, whitelist)
+    params: Dict[str, Any] = {'tenant_id': t['id']}
+    if database_name and str(database_name).strip():
+        params['database_name'] = str(database_name).strip()
+    rows = call_vast_api(client, 'topics', 'get', params=params, whitelist=whitelist)
+    return [redact(r) for r in rows] if isinstance(rows, list) else []
+
+
+def create_topic(
+    cluster: str,
+    tenant: str,
+    database_name: str,
+    name: str,
+    topic_partitions: int = 3,
+    retention_ms: int = 21600000,
+) -> Dict[str, Any]:
+    """Create a Kafka / Event Broker topic in a tenant's broker bucket."""
+    if not database_name or not str(database_name).strip():
+        raise ValueError("database_name (broker bucket name) is required")
+    if not name or not str(name).strip():
+        raise ValueError("name is required")
+    if int(topic_partitions) < 1:
+        raise ValueError("topic_partitions must be >= 1")
+    if int(retention_ms) < 1:
+        raise ValueError("retention_ms must be >= 1")
+
+    cluster_address, cluster_info, client, whitelist = _connect(cluster)
+    t = resolve_tenant(client, cluster_address, cluster_info, tenant, whitelist)
+    payload: Dict[str, Any] = {
+        'tenant_id': t['id'],
+        'database_name': str(database_name).strip(),
+        'name': str(name).strip(),
+        'topic_partitions': int(topic_partitions),
+        'retention_ms': int(retention_ms),
+    }
+    logging.info(
+        f"Creating Event Broker topic name={payload['name']} database={payload['database_name']} "
+        f"tenant={t['name']} on {cluster_address}"
+    )
+    created = call_vast_api(client, 'topics', 'post', params=payload, whitelist=whitelist, target=t)
+    row = _first(created)
+    return {
+        'Cluster': cluster_address,
+        'Tenant': t['name'],
+        'Database': payload['database_name'],
+        'Name': row.get('name', payload['name']),
+        'Partitions': row.get('topic_partitions', payload['topic_partitions']),
+        'Retention (ms)': row.get('retention_ms', payload['retention_ms']),
+    }

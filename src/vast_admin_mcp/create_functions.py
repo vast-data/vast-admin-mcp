@@ -350,6 +350,9 @@ def create_view(
     qos_policy: Optional[str] = None,
     kafka_vip_pools: Optional[str] = None,
     name: Optional[str] = None,
+    is_kafka_unencrypted_conn_allowed: Optional[bool] = None,
+    kafka_unencrypted_auth_mechanism: Optional[str] = None,
+    kafka_is_authorization_required: Optional[bool] = None,
 ) -> List[Dict[str, str]]:
     """Create a view in a VAST cluster. Provide cluster and path at minimum.
 
@@ -446,6 +449,12 @@ def create_view(
         payload['bucket_owner'] = bucket_owner
     if kafka_vip_pools:
         payload['kafka_vip_pools'] = _resolve_vippool_ids(client, kafka_vip_pools, whitelist)
+    if is_kafka_unencrypted_conn_allowed is not None:
+        payload['is_kafka_unencrypted_conn_allowed'] = bool(is_kafka_unencrypted_conn_allowed)
+    if kafka_unencrypted_auth_mechanism is not None and str(kafka_unencrypted_auth_mechanism).strip():
+        payload['kafka_unencrypted_auth_mechanism'] = str(kafka_unencrypted_auth_mechanism).strip()
+    if kafka_is_authorization_required is not None:
+        payload['kafka_is_authorization_required'] = bool(kafka_is_authorization_required)
     
     try:
         logging.info(f"Creating view on cluster={cluster_address} tenant={tenant}, path={path} policy: {policy} {'Hard quota: ' + hard_quota if hard_quota else ''}")
@@ -1289,29 +1298,52 @@ def create_support_bundle(
 def create_tenant(
     cluster: str,
     name: str,
-    client_ip_ranges: Any,
+    client_ip_ranges: Optional[Any] = None,
+    local_provider: Optional[str] = None,
+    application_users_group_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Create a tenant with client IP ranges.
+    """Create a tenant with optional client IP ranges, local provider, and DataEngine app group.
 
     Args:
         cluster: Cluster address or name. Required.
         name: Tenant name. Required.
-        client_ip_ranges: List of [start, end] pairs, or comma-separated
+        client_ip_ranges: Optional list of [start, end] pairs, or comma-separated
             "start-end" / single-IP strings.
+        local_provider: Optional local provider name or numeric id.
+        application_users_group_name: Optional group name granted DataEngine application access.
     """
     if not name or not str(name).strip():
         raise ValueError("name is required for tenant creation")
 
-    ranges = _parse_ip_ranges(client_ip_ranges, arg_name='client_ip_ranges')
+    has_ranges = (
+        client_ip_ranges is not None
+        and (not isinstance(client_ip_ranges, str) or bool(client_ip_ranges.strip()))
+        and (not isinstance(client_ip_ranges, list) or len(client_ip_ranges) > 0)
+    )
+    ranges = _parse_ip_ranges(client_ip_ranges, arg_name='client_ip_ranges') if has_ranges else None
     config = load_config()
     cluster_address, _, _ = resolve_cluster_identifier(cluster, config)
     client = create_vast_client(cluster_address)
     whitelist = get_api_whitelist()
 
-    payload = {
+    payload: Dict[str, Any] = {
         'name': str(name).strip(),
-        'client_ip_ranges': ranges,
     }
+    if ranges is not None:
+        payload['client_ip_ranges'] = ranges
+    provider_token = None if local_provider is None else str(local_provider).strip()
+    if provider_token:
+        if provider_token.isdigit():
+            payload['local_provider_id'] = int(provider_token)
+        else:
+            provider_id = get_id_by_name(client, 'localproviders', provider_token, whitelist=whitelist)
+            if not provider_id:
+                raise ValueError(f"Local provider '{provider_token}' not found on cluster {cluster_address}.")
+            payload['local_provider_id'] = int(provider_id)
+    app_group = None if application_users_group_name is None else str(application_users_group_name).strip()
+    if app_group:
+        payload['application_users_group_name'] = app_group
+
     logging.info(f"Creating tenant name={payload['name']} on cluster={cluster_address}")
     created = call_vast_api(
         client=client,
@@ -1321,13 +1353,19 @@ def create_tenant(
         whitelist=whitelist,
     )
     tenant = created[0] if created else {}
-    return {
+    out: Dict[str, Any] = {
         'Cluster': cluster_address,
         'ID': tenant.get('id'),
+        'GUID': tenant.get('guid'),
         'Name': tenant.get('name', payload['name']),
         'Client IP Ranges': tenant.get('client_ip_ranges', ranges),
         'Client IP Ranges Summary': tenant.get('client_ip_ranges_summary'),
     }
+    if 'local_provider_id' in payload or tenant.get('local_provider_id') is not None:
+        out['Local Provider ID'] = tenant.get('local_provider_id', payload.get('local_provider_id'))
+    if app_group or tenant.get('application_users_group_name'):
+        out['Application Users Group'] = tenant.get('application_users_group_name', app_group)
+    return out
 
 
 def create_vippool(
@@ -1342,6 +1380,7 @@ def create_vippool(
     port_membership: str = 'ALL',
     cnode_ids: Optional[Any] = None,
     enabled: bool = True,
+    domain_name: str = '',
 ) -> Dict[str, Any]:
     """Create a VIP pool.
 
@@ -1395,6 +1434,8 @@ def create_vippool(
         'cnode_ids': resolved_cnode_ids,
         'enabled': bool(enabled),
     }
+    if domain_name and str(domain_name).strip():
+        payload['domain_name'] = str(domain_name).strip()
     logging.info(
         f"Creating vippool name={payload['name']} tenant={tenant_label} on cluster={cluster_address}"
     )
@@ -1423,6 +1464,10 @@ def create_user(
     name: str,
     uid: int,
     local_provider: Optional[str] = None,
+    gids: Optional[Any] = None,
+    leading_gid: Optional[int] = None,
+    allow_create_bucket: Optional[bool] = None,
+    allow_delete_bucket: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Create a local user.
 
@@ -1451,11 +1496,23 @@ def create_user(
             raise ValueError(f"Local provider '{provider_token}' not found on cluster {cluster_address}.")
         provider_label = provider_token
 
-    payload = {
+    payload: Dict[str, Any] = {
         'name': str(name).strip(),
         'uid': int(uid),
         'local_provider_id': int(local_provider_id),
     }
+    if gids is not None:
+        raw_gids = gids if isinstance(gids, list) else [g.strip() for g in str(gids).split(',') if g.strip()]
+        parsed_gids = [int(g) for g in raw_gids if str(g).strip()]
+        if parsed_gids:
+            payload['gids'] = parsed_gids
+    if leading_gid is not None:
+        payload['leading_gid'] = int(leading_gid)
+    if allow_create_bucket is not None:
+        payload['allow_create_bucket'] = bool(allow_create_bucket)
+    if allow_delete_bucket is not None:
+        payload['allow_delete_bucket'] = bool(allow_delete_bucket)
+
     logging.info(f"Creating user name={payload['name']} uid={payload['uid']} on cluster={cluster_address}")
     created = call_vast_api(
         client=client,
@@ -1465,7 +1522,7 @@ def create_user(
         whitelist=whitelist,
     )
     user = created[0] if created else {}
-    return {
+    out: Dict[str, Any] = {
         'Cluster': cluster_address,
         'ID': user.get('id'),
         'Name': user.get('name', payload['name']),
@@ -1473,6 +1530,11 @@ def create_user(
         'Local Provider': provider_label,
         'Local Provider ID': user.get('local_provider_id', local_provider_id),
     }
+    if 'gids' in payload or user.get('gids'):
+        out['GIDs'] = user.get('gids', payload.get('gids'))
+    if 'leading_gid' in payload or user.get('leading_gid') is not None:
+        out['Leading GID'] = user.get('leading_gid', payload.get('leading_gid'))
+    return out
 
 
 def create_group(
@@ -1538,6 +1600,7 @@ def create_viewpolicy(
     allowed_characters: str = 'LCD',
     nfs_read_write: Optional[Any] = None,
     s3_read_write: Optional[Any] = None,
+    s3_visibility_groups: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Create a view policy.
 
@@ -1576,6 +1639,10 @@ def create_viewpolicy(
         'nfs_read_write': _as_list(nfs_read_write, ['*']),
         's3_read_write': _as_list(s3_read_write, ['*']),
     }
+    if s3_visibility_groups is not None:
+        vis_groups = _as_list(s3_visibility_groups, [])
+        if vis_groups:
+            payload['s3_visibility_groups'] = vis_groups
     logging.info(
         f"Creating viewpolicy name={payload['name']} tenant={tenant_name} on cluster={cluster_address}"
     )

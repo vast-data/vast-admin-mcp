@@ -81,6 +81,7 @@ api_whitelist:
 
   # DataEngine tenant setup: provisioning, mTLS credentials, Kubernetes clusters, container registries
   - dataengine: [post, delete]  # Allows all sub-endpoints like dataengine.setup-provisioning
+  - topics: [post, delete]  # GET + POST + DELETE for DataEngine event broker topics
 
 # ============================================================================
 # Variables Section
