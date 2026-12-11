@@ -28,7 +28,7 @@
 api_whitelist:
   # Core cluster endpoints
   - clusters
-  - tenants: [post]  # GET + POST for create; delete intentionally not allowed
+  - tenants: [post, patch]  # GET + POST for create + PATCH for modify_tenant_vast; delete intentionally not allowed
   - cnodes
   - dnodes
   - eboxes
