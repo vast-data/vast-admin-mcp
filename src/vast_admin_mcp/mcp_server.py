@@ -104,7 +104,7 @@ if True:  # Always import, but only register when read_write=True
     try:
         from .create_functions import (
             create_view, create_view_from_template, create_snapshot, create_clone, create_quota,
-            create_support_bundle, create_tenant, create_vippool, create_user, create_viewpolicy,
+            create_support_bundle, create_tenant, modify_tenant, create_vippool, create_user, create_viewpolicy,
             create_s3_key, create_group,
         )
         from .dataengine_functions import enable_dataengine
@@ -119,6 +119,7 @@ if True:  # Always import, but only register when read_write=True
         create_quota = None
         create_support_bundle = None
         create_tenant = None
+        modify_tenant = None
         create_vippool = None
         create_user = None
         create_viewpolicy = None
@@ -1938,13 +1939,18 @@ def start_mcp(
                 logging.error(f"Error creating support bundle: {e}")
                 raise
 
-        @mcp.tool(name="create_tenant_vast", description="Create a VAST tenant with optional client IP ranges, local provider, and DataEngine app group")
+        @mcp.tool(name="create_tenant_vast", description="Create a VAST tenant with optional client IP ranges, AD tenant login, tenant admins group, and DataEngine RBAC")
         async def create_tenant_mcp(
             cluster: str,
             name: str,
             client_ip_ranges: str = '',
             local_provider: str = '',
             application_users_group_name: str = '',
+            ad_provider_id: int = 0,
+            login_name_primary_provider: str = '',
+            tenant_admins_group_name: str = '',
+            data_engine_role_enabled: Optional[bool] = None,
+            data_engine_s3_policy_enabled: Optional[bool] = None,
             dry_run: bool = False,
         ):
             """
@@ -1956,7 +1962,12 @@ def start_mcp(
                 client_ip_ranges: Optional comma-separated IP or start-end ranges
                     (e.g. "10.0.0.1,10.0.0.10-10.0.0.20").
                 local_provider: Optional local provider name or id (e.g. "1" or "default").
-                application_users_group_name: Optional app group name granted DataEngine access on the tenant.
+                application_users_group_name: Optional non-cluster-admin app group name granted DataEngine access.
+                ad_provider_id: Optional Active Directory provider numeric id to attach (e.g. 1).
+                login_name_primary_provider: Optional primary login provider (e.g. "AD", "LOCAL", "NONE").
+                tenant_admins_group_name: Optional AD/LDAP group name for tenant admins (e.g. "octo").
+                data_engine_role_enabled: Optional bool to auto-create tenant-aware VMS Role data-engine-<tenant>.
+                data_engine_s3_policy_enabled: Optional bool to auto-create reserved Identity Policy data-engine-<tenant>.
                 dry_run: When true, send nothing: return the requests this would send (secrets masked).
             """
             if not read_write:
@@ -1968,10 +1979,65 @@ def start_mcp(
                     client_ip_ranges=client_ip_ranges or None,
                     local_provider=local_provider or None,
                     application_users_group_name=application_users_group_name or None,
+                    ad_provider_id=ad_provider_id or None,
+                    login_name_primary_provider=login_name_primary_provider or None,
+                    tenant_admins_group_name=tenant_admins_group_name or None,
+                    data_engine_role_enabled=data_engine_role_enabled,
+                    data_engine_s3_policy_enabled=data_engine_s3_policy_enabled,
                 )
                 return _make_result(result)
             except Exception as e:
                 logging.error(f"Error creating tenant: {e}")
+                raise
+
+        @mcp.tool(name="modify_tenant_vast", description="Modify an existing VAST tenant's AD tenant login, tenant admins group, DataEngine RBAC, or client IP ranges")
+        async def modify_tenant_mcp(
+            cluster: str,
+            name: str,
+            client_ip_ranges: str = '',
+            local_provider: str = '',
+            application_users_group_name: str = '',
+            ad_provider_id: int = 0,
+            login_name_primary_provider: str = '',
+            tenant_admins_group_name: str = '',
+            data_engine_role_enabled: Optional[bool] = None,
+            data_engine_s3_policy_enabled: Optional[bool] = None,
+            dry_run: bool = False,
+        ):
+            """
+            Modify an existing tenant on a VAST cluster (PATCH /tenants/{id}).
+
+            Args:
+                cluster: Cluster address or name. Required.
+                name: Tenant name or numeric id. Required.
+                client_ip_ranges: Optional comma-separated IP or start-end ranges.
+                local_provider: Optional local provider name or id.
+                application_users_group_name: Optional non-cluster-admin app group name granted DataEngine access.
+                ad_provider_id: Optional Active Directory provider numeric id to attach (e.g. 1).
+                login_name_primary_provider: Optional primary login provider (e.g. "AD", "LOCAL", "NONE").
+                tenant_admins_group_name: Optional AD/LDAP group name for tenant admins (e.g. "octo").
+                data_engine_role_enabled: Optional bool to auto-create tenant-aware VMS Role data-engine-<tenant>.
+                data_engine_s3_policy_enabled: Optional bool to auto-create reserved Identity Policy data-engine-<tenant>.
+                dry_run: When true, send nothing: return the requests this would send.
+            """
+            if not read_write:
+                raise ValueError(readonly_error_msg)
+            try:
+                result = _run_write(dry_run, modify_tenant,
+                    cluster=cluster,
+                    name=name,
+                    client_ip_ranges=client_ip_ranges or None,
+                    local_provider=local_provider or None,
+                    application_users_group_name=application_users_group_name or None,
+                    ad_provider_id=ad_provider_id or None,
+                    login_name_primary_provider=login_name_primary_provider or None,
+                    tenant_admins_group_name=tenant_admins_group_name or None,
+                    data_engine_role_enabled=data_engine_role_enabled,
+                    data_engine_s3_policy_enabled=data_engine_s3_policy_enabled,
+                )
+                return _make_result(result)
+            except Exception as e:
+                logging.error(f"Error modifying tenant: {e}")
                 raise
 
         @mcp.tool(name="create_vippool_vast", description="Create a VAST VIP pool (supports tenantless pools)")

@@ -1301,8 +1301,13 @@ def create_tenant(
     client_ip_ranges: Optional[Any] = None,
     local_provider: Optional[str] = None,
     application_users_group_name: Optional[str] = None,
+    ad_provider_id: Optional[int] = None,
+    login_name_primary_provider: Optional[str] = None,
+    tenant_admins_group_name: Optional[str] = None,
+    data_engine_role_enabled: Optional[bool] = None,
+    data_engine_s3_policy_enabled: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Create a tenant with optional client IP ranges, local provider, and DataEngine app group.
+    """Create a tenant with optional client IP ranges, AD tenant login, and DataEngine RBAC settings.
 
     Args:
         cluster: Cluster address or name. Required.
@@ -1310,7 +1315,12 @@ def create_tenant(
         client_ip_ranges: Optional list of [start, end] pairs, or comma-separated
             "start-end" / single-IP strings.
         local_provider: Optional local provider name or numeric id.
-        application_users_group_name: Optional group name granted DataEngine application access.
+        application_users_group_name: Optional non-cluster-admin group name granted DataEngine application access.
+        ad_provider_id: Optional Active Directory provider numeric id to attach to the tenant.
+        login_name_primary_provider: Optional primary login provider (e.g. "AD", "LDAP", "LOCAL", "NONE").
+        tenant_admins_group_name: Optional AD/LDAP group name granted tenant-admin access (e.g. "octo").
+        data_engine_role_enabled: Optional bool to auto-create tenant-aware VMS Role `data-engine-<tenant>`.
+        data_engine_s3_policy_enabled: Optional bool to auto-create reserved Identity Policy `data-engine-<tenant>`.
     """
     if not name or not str(name).strip():
         raise ValueError("name is required for tenant creation")
@@ -1343,6 +1353,18 @@ def create_tenant(
     app_group = None if application_users_group_name is None else str(application_users_group_name).strip()
     if app_group:
         payload['application_users_group_name'] = app_group
+    if ad_provider_id is not None and int(ad_provider_id) > 0:
+        payload['ad_provider_id'] = int(ad_provider_id)
+    login_prov = None if login_name_primary_provider is None else str(login_name_primary_provider).strip()
+    if login_prov:
+        payload['login_name_primary_provider'] = login_prov
+    admins_group = None if tenant_admins_group_name is None else str(tenant_admins_group_name).strip()
+    if admins_group:
+        payload['tenant_admins_group_name'] = admins_group
+    if data_engine_role_enabled is not None:
+        payload['data_engine_role_enabled'] = bool(data_engine_role_enabled)
+    if data_engine_s3_policy_enabled is not None:
+        payload['data_engine_s3_policy_enabled'] = bool(data_engine_s3_policy_enabled)
 
     logging.info(f"Creating tenant name={payload['name']} on cluster={cluster_address}")
     created = call_vast_api(
@@ -1365,7 +1387,102 @@ def create_tenant(
         out['Local Provider ID'] = tenant.get('local_provider_id', payload.get('local_provider_id'))
     if app_group or tenant.get('application_users_group_name'):
         out['Application Users Group'] = tenant.get('application_users_group_name', app_group)
+    if 'ad_provider_id' in payload or tenant.get('ad_provider_id') is not None:
+        out['AD Provider ID'] = tenant.get('ad_provider_id', payload.get('ad_provider_id'))
+    if login_prov or tenant.get('login_name_primary_provider'):
+        out['Login Primary Provider'] = tenant.get('login_name_primary_provider', login_prov)
+    if admins_group or tenant.get('tenant_admins_group_name'):
+        out['Tenant Admins Group'] = tenant.get('tenant_admins_group_name', admins_group)
+    if 'data_engine_role_enabled' in payload or tenant.get('data_engine_role_enabled') is not None:
+        out['DataEngine Role Enabled'] = tenant.get('data_engine_role_enabled', payload.get('data_engine_role_enabled'))
+    if 'data_engine_s3_policy_enabled' in payload or tenant.get('data_engine_s3_policy_enabled') is not None:
+        out['DataEngine S3 Policy Enabled'] = tenant.get('data_engine_s3_policy_enabled', payload.get('data_engine_s3_policy_enabled'))
     return out
+
+
+def modify_tenant(
+    cluster: str,
+    name: str,
+    client_ip_ranges: Optional[Any] = None,
+    local_provider: Optional[str] = None,
+    application_users_group_name: Optional[str] = None,
+    ad_provider_id: Optional[int] = None,
+    login_name_primary_provider: Optional[str] = None,
+    tenant_admins_group_name: Optional[str] = None,
+    data_engine_role_enabled: Optional[bool] = None,
+    data_engine_s3_policy_enabled: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Modify an existing tenant's AD login, tenant admins, DataEngine RBAC, or IP ranges (PATCH /tenants/{id})."""
+    if not name or not str(name).strip():
+        raise ValueError("name is required to modify a tenant")
+
+    config = load_config()
+    cluster_address, _, _ = resolve_cluster_identifier(cluster, config)
+    client = create_vast_client(cluster_address)
+    whitelist = get_api_whitelist()
+
+    tenant_token = str(name).strip()
+    tenant_id = int(tenant_token) if tenant_token.isdigit() else get_id_by_name(client, 'tenants', tenant_token, whitelist=whitelist)
+    if not tenant_id:
+        raise ValueError(f"Tenant '{tenant_token}' not found on cluster {cluster_address}.")
+
+    payload: Dict[str, Any] = {'id': int(tenant_id)}
+    has_ranges = (
+        client_ip_ranges is not None
+        and (not isinstance(client_ip_ranges, str) or bool(client_ip_ranges.strip()))
+        and (not isinstance(client_ip_ranges, list) or len(client_ip_ranges) > 0)
+    )
+    if has_ranges:
+        payload['client_ip_ranges'] = _parse_ip_ranges(client_ip_ranges, arg_name='client_ip_ranges')
+    provider_token = None if local_provider is None else str(local_provider).strip()
+    if provider_token:
+        if provider_token.isdigit():
+            payload['local_provider_id'] = int(provider_token)
+        else:
+            provider_id = get_id_by_name(client, 'localproviders', provider_token, whitelist=whitelist)
+            if not provider_id:
+                raise ValueError(f"Local provider '{provider_token}' not found on cluster {cluster_address}.")
+            payload['local_provider_id'] = int(provider_id)
+    app_group = None if application_users_group_name is None else str(application_users_group_name).strip()
+    if app_group:
+        payload['application_users_group_name'] = app_group
+    if ad_provider_id is not None and int(ad_provider_id) > 0:
+        payload['ad_provider_id'] = int(ad_provider_id)
+    login_prov = None if login_name_primary_provider is None else str(login_name_primary_provider).strip()
+    if login_prov:
+        payload['login_name_primary_provider'] = login_prov
+    admins_group = None if tenant_admins_group_name is None else str(tenant_admins_group_name).strip()
+    if admins_group:
+        payload['tenant_admins_group_name'] = admins_group
+    if data_engine_role_enabled is not None:
+        payload['data_engine_role_enabled'] = bool(data_engine_role_enabled)
+    if data_engine_s3_policy_enabled is not None:
+        payload['data_engine_s3_policy_enabled'] = bool(data_engine_s3_policy_enabled)
+
+    if len(payload) <= 1:
+        raise ValueError("Provide at least one tenant attribute to modify.")
+
+    logging.info(f"Modifying tenant id={tenant_id} ({tenant_token}) on cluster={cluster_address}")
+    updated = call_vast_api(
+        client=client,
+        endpoint='tenants',
+        method='patch',
+        params=payload,
+        whitelist=whitelist,
+    )
+    tenant = updated[0] if updated else {}
+    return {
+        'Cluster': cluster_address,
+        'ID': tenant.get('id', tenant_id),
+        'GUID': tenant.get('guid'),
+        'Name': tenant.get('name', tenant_token),
+        'AD Provider ID': tenant.get('ad_provider_id', payload.get('ad_provider_id')),
+        'Login Primary Provider': tenant.get('login_name_primary_provider', payload.get('login_name_primary_provider')),
+        'Tenant Admins Group': tenant.get('tenant_admins_group_name', payload.get('tenant_admins_group_name')),
+        'Application Users Group': tenant.get('application_users_group_name', payload.get('application_users_group_name')),
+        'DataEngine Role Enabled': tenant.get('data_engine_role_enabled', payload.get('data_engine_role_enabled')),
+        'DataEngine S3 Policy Enabled': tenant.get('data_engine_s3_policy_enabled', payload.get('data_engine_s3_policy_enabled')),
+    }
 
 
 def create_vippool(
