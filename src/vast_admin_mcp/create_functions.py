@@ -1426,7 +1426,7 @@ def modify_tenant(
     if not tenant_id:
         raise ValueError(f"Tenant '{tenant_token}' not found on cluster {cluster_address}.")
 
-    payload: Dict[str, Any] = {'id': int(tenant_id)}
+    payload: Dict[str, Any] = {}
     has_ranges = (
         client_ip_ranges is not None
         and (not isinstance(client_ip_ranges, str) or bool(client_ip_ranges.strip()))
@@ -1459,18 +1459,22 @@ def modify_tenant(
     if data_engine_s3_policy_enabled is not None:
         payload['data_engine_s3_policy_enabled'] = bool(data_engine_s3_policy_enabled)
 
-    if len(payload) <= 1:
+    if not payload:
         raise ValueError("Provide at least one tenant attribute to modify.")
 
+    if whitelist is not None:
+        if 'tenants' not in whitelist:
+            raise ValueError(
+                "Access denied: endpoint 'tenants' is not in the API whitelist. "
+                "Please contact your administrator to add it to the api_whitelist section."
+            )
+        allowed_methods = whitelist.get('tenants', [])
+        if allowed_methods and 'patch' not in allowed_methods:
+            raise ValueError("Access denied: HTTP method 'PATCH' is not allowed for endpoint 'tenants'.")
+
     logging.info(f"Modifying tenant id={tenant_id} ({tenant_token}) on cluster={cluster_address}")
-    updated = call_vast_api(
-        client=client,
-        endpoint='tenants',
-        method='patch',
-        params=payload,
-        whitelist=whitelist,
-    )
-    tenant = updated[0] if updated else {}
+    updated = send_write(client, f'tenants.{int(tenant_id)}', 'patch', payload)
+    tenant = updated[0] if isinstance(updated, list) and updated else (updated if isinstance(updated, dict) else {})
     return {
         'Cluster': cluster_address,
         'ID': tenant.get('id', tenant_id),
