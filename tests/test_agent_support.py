@@ -385,7 +385,11 @@ class TestDataEngine(VmsTestCase):
     def test_delete_by_name_uses_the_guid(self):
         with dry_run() as recorded:
             self.de.delete_dataengine('kubernetes_clusters', ADDRESS, 'sandbox', 'kube')
-        self.assertEqual(recorded, [{'method': 'DELETE', 'path': '/api/latest/dataengine/kubernetes-clusters/k-1/', 'body': {}}])
+        self.assertEqual(recorded, [{
+            'method': 'DELETE',
+            'path': '/api/latest/dataengine/kubernetes-clusters/k-1/',
+            'body': {'tenant_guid': 'tg-9'},
+        }])
         with self.assertRaises(ValueError):
             self.de.delete_dataengine('kubernetes_clusters', ADDRESS, 'sandbox', 'other')
 

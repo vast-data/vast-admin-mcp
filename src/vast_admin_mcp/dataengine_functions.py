@@ -227,9 +227,16 @@ def delete_dataengine(kind: str, cluster: str, tenant: str, name: str) -> str:
     if 'delete' not in (whitelist.get('dataengine') or []):
         raise ValueError("Access denied: HTTP method 'DELETE' is not allowed for endpoint 'dataengine'.")
     t = resolve_tenant(client, cluster_address, cluster_info, tenant, whitelist)
+    t_guid = _require_guid(t)
     label = kind.replace('_', ' ')
-    obj = _one_by_name(_list_kind(client, kind, _require_guid(t), whitelist), str(name or '').strip(), label)
-    send_write(client, f"dataengine.{DATAENGINE_KINDS[kind]}.{obj['guid']}", 'delete', target=obj)
+    obj = _one_by_name(_list_kind(client, kind, t_guid, whitelist), str(name or '').strip(), label)
+    send_write(
+        client,
+        f"dataengine.{DATAENGINE_KINDS[kind]}.{obj['guid']}",
+        'delete',
+        params={'tenant_guid': t_guid},
+        target=obj,
+    )
     return f"Deleted DataEngine {label} {obj['name']} (guid={obj['guid']}) on cluster={cluster_address}"
 
 
