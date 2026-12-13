@@ -1,5 +1,8 @@
 """MCP server tools for vast-admin-mcp."""
 
+import asyncio
+import functools
+import inspect
 import json
 import logging
 import os
@@ -17,6 +20,39 @@ try:
     STARLETTE_AVAILABLE = True
 except ImportError:
     STARLETTE_AVAILABLE = False
+
+
+def _install_threadpool_tool_offload(mcp: FastMCP) -> None:
+    """Wrap ``mcp.tool`` so blocking synchronous VMS tool handlers run in worker threads.
+
+    Tool handlers in ``mcp_server.py`` (static, dynamic, merged, and write tools) perform
+    synchronous HTTP calls via ``vastpy`` / ``requests``. Running them directly on uvicorn's
+    asyncio event loop serializes concurrent tool calls and starves ``GET /health`` liveness
+    probes. Offloading each tool invocation via ``asyncio.to_thread`` keeps the event loop
+    responsive while preserving ``contextvars`` (e.g. FastMCP's per-request HTTP headers)
+    and exact tool signatures for FastMCP schema generation.
+    """
+    orig_tool = mcp.tool
+
+    def _wrap_func(fn):
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def _offloaded(*args, **kwargs):
+                return await asyncio.to_thread(lambda: asyncio.run(fn(*args, **kwargs)))
+        else:
+            @functools.wraps(fn)
+            async def _offloaded(*args, **kwargs):
+                return await asyncio.to_thread(fn, *args, **kwargs)
+        _offloaded.__signature__ = inspect.signature(fn)
+        return _offloaded
+
+    def _offloaded_tool(*d_args, **d_kwargs):
+        if len(d_args) == 1 and callable(d_args[0]) and not d_kwargs:
+            return orig_tool(_wrap_func(d_args[0]))
+        inner = orig_tool(*d_args, **d_kwargs)
+        return lambda fn: inner(_wrap_func(fn))
+
+    mcp.tool = _offloaded_tool  # type: ignore[method-assign]
 
 
 def _make_result(data: Any) -> ToolResult:
@@ -316,6 +352,7 @@ def start_mcp(
         ]
     
     mcp = FastMCP("VAST Admin MCP Server", auth=auth)
+    _install_threadpool_tool_offload(mcp)
     
     # Add health check endpoint for HTTP transport
     if transport != "stdio" and STARLETTE_AVAILABLE:
