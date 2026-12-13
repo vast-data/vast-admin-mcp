@@ -50,7 +50,7 @@ class TestListTemplateOrion444059(unittest.TestCase):
 
     def test_whitelist_methods(self):
         wl = _parser().get_api_whitelist()
-        self.assertEqual(wl['tenants'], ['get', 'post'])
+        self.assertEqual(wl['tenants'], ['get', 'post', 'patch'])
         self.assertIn('delete', wl['vippools'])
         self.assertIn('delete', wl['users'])
         self.assertIn('delete', wl['viewpolicies'])
