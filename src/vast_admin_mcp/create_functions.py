@@ -1489,6 +1489,58 @@ def modify_tenant(
     }
 
 
+def delete_tenant(
+    cluster: str,
+    name: str,
+    force: bool = False,
+) -> str:
+    """Delete a VAST tenant by name or numeric id. Refuses to delete the default tenant."""
+    if not cluster or not cluster.strip():
+        raise ValueError("cluster is required")
+    if ',' in cluster:
+        raise ValueError("delete_tenant requires a single cluster name, not a comma-separated list")
+    tenant_token = str(name or '').strip()
+    if not tenant_token:
+        raise ValueError("name is required")
+    if tenant_token.lower() == 'default' or tenant_token == '1':
+        raise ValueError("Refusing to delete the default tenant")
+
+    config = load_config()
+    cluster_address, _, _ = resolve_cluster_identifier(cluster.strip(), config)
+    client = create_vast_client(cluster_address)
+    whitelist = get_api_whitelist()
+
+    if whitelist is not None:
+        if 'tenants' not in whitelist:
+            raise ValueError(
+                "Access denied: endpoint 'tenants' is not in the API whitelist. "
+                "Please contact your administrator to add it to the api_whitelist section."
+            )
+        allowed_methods = whitelist.get('tenants', [])
+        if allowed_methods and 'delete' not in allowed_methods:
+            raise ValueError("Access denied: HTTP method 'DELETE' is not allowed for endpoint 'tenants'.")
+
+    if tenant_token.isdigit():
+        rows = call_vast_api(client, 'tenants', 'get', params={'id': int(tenant_token)}, whitelist=whitelist)
+    else:
+        rows = call_vast_api(client, 'tenants', 'get', params={'name': tenant_token}, whitelist=whitelist)
+        rows = [r for r in (rows or []) if str(r.get('name', '')).strip().lower() == tenant_token.lower()]
+
+    if not rows:
+        raise ValueError(f"Tenant '{tenant_token}' not found on cluster {cluster_address}")
+    target = rows[0]
+    tenant_id = target.get('id')
+    if tenant_id is None:
+        raise ValueError(f"Matched tenant '{tenant_token}' has no id; cannot delete")
+    if int(tenant_id) == 1 or str(target.get('name', '')).strip().lower() == 'default':
+        raise ValueError("Refusing to delete the default tenant")
+
+    params: Optional[Dict[str, Any]] = {'force': True} if force else None
+    logging.info(f"Deleting tenant id={tenant_id} ({target.get('name', tenant_token)}) force={force} on cluster={cluster_address}")
+    send_write(client, f'tenants.{int(tenant_id)}', 'delete', params=params, target=target)
+    return f"Deleted tenant {target.get('name', tenant_token)} (id={tenant_id}) on cluster={cluster_address}"
+
+
 def create_vippool(
     cluster: str,
     name: str,

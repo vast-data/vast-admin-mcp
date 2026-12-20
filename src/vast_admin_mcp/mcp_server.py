@@ -2340,6 +2340,87 @@ def start_mcp(
                 retention_ms=retention_ms,
             ))
 
+        @mcp.tool(name="delete_topic_vast", description="Delete an Event Broker (Kafka) topic from a tenant's broker bucket")
+        async def delete_topic_mcp(
+            cluster: str,
+            tenant: str,
+            database_name: str,
+            name: str,
+            dry_run: bool = False,
+        ):
+            """
+            Delete an Event Broker (Kafka) topic from a tenant's broker bucket. Requires --read-write.
+
+            Args:
+                cluster: Cluster address or name. Required.
+                tenant: Tenant name. Required.
+                database_name: Broker S3 bucket / database name. Required.
+                name: Topic name to delete. Required.
+                dry_run: When true, send nothing: return the requests this would send.
+            """
+            if not read_write:
+                raise ValueError(readonly_error_msg)
+            from .dataengine_functions import delete_topic
+            return _make_result(_run_write(dry_run, delete_topic,
+                cluster=cluster,
+                tenant=tenant,
+                database_name=database_name,
+                name=name,
+            ))
+
+        @mcp.tool(name="delete_schema_vast", description="Delete a VastDB schema from a tenant's database / broker bucket")
+        async def delete_schema_mcp(
+            cluster: str,
+            tenant: str,
+            database_name: str,
+            name: str,
+            dry_run: bool = False,
+        ):
+            """
+            Delete a VastDB schema from a tenant's database / broker bucket (e.g. before deleting a broker view). Requires --read-write.
+
+            Args:
+                cluster: Cluster address or name. Required.
+                tenant: Tenant name. Required.
+                database_name: Broker S3 bucket / database name. Required.
+                name: Schema name to delete. Required.
+                dry_run: When true, send nothing: return the requests this would send.
+            """
+            if not read_write:
+                raise ValueError(readonly_error_msg)
+            from .dataengine_functions import delete_schema
+            return _make_result(_run_write(dry_run, delete_schema,
+                cluster=cluster,
+                tenant=tenant,
+                database_name=database_name,
+                name=name,
+            ))
+
+        @mcp.tool(name="delete_tenant_vast", description="Delete a VAST tenant by name or id (refuses default tenant)")
+        async def delete_tenant_mcp(
+            cluster: str,
+            name: str,
+            force: bool = False,
+            dry_run: bool = False,
+        ):
+            """
+            Delete a VAST tenant by name or numeric id. Refuses to delete the default tenant. Requires --read-write.
+
+            Args:
+                cluster: Cluster address or name. Required.
+                name: Tenant name or numeric id to delete. Required.
+                force: When true, pass force=true to VMS to remove remaining child dependencies.
+                dry_run: When true, send nothing: return the requests this would send.
+            """
+            if not read_write:
+                raise ValueError(readonly_error_msg)
+            from .create_functions import delete_tenant
+            return _make_result(_run_write(dry_run, delete_tenant,
+                cluster=cluster,
+                name=name,
+                force=force,
+            ))
+
         @mcp.tool(name="enable_dataengine_vast", description="Enable DataEngine on a VAST tenant (asynchronous; check with dataengine_status_vast)")
         async def enable_dataengine_mcp(
             cluster: str,

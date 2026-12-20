@@ -23,8 +23,8 @@ from vast_admin_mcp.write_control import WriteRefused, dry_run, dry_run_result
 ADDRESS = 'vms.example'
 PER_REQUEST = {'cluster': ADDRESS, 'auth_method': 'per_request'}
 WHITELIST = {
-    'tenants': ['get', 'post'], 'views': ['get', 'post', 'delete'], 'vippools': ['get', 'post', 'delete'],
-    'viewpolicies': ['get', 'post', 'delete'], 'topics': ['get', 'post', 'delete'],
+    'tenants': ['get', 'post', 'patch', 'delete'], 'views': ['get', 'post', 'delete'], 'vippools': ['get', 'post', 'delete'],
+    'viewpolicies': ['get', 'post', 'delete'], 'topics': ['get', 'post', 'delete'], 'schemas': ['get', 'delete'],
     'managers': ['get'], 'groups': ['get', 'post', 'delete'], 'dataengine': ['get', 'post', 'delete'],
     'qospolicies': ['get', 'post'], 'localproviders': ['get'], 'users': ['get', 'post', 'delete'],
 }
@@ -533,6 +533,40 @@ class TestDataEngineTenantSetupParams(VmsTestCase):
         }])
         self.assertEqual(res['Partitions'], 4)
 
+    def test_delete_topic_and_schema(self):
+        from vast_admin_mcp import dataengine_functions as de
+        self.vms.routes[('GET', '/tenants/')] = {'results': [{'id': 20, 'name': 'de-lab', 'guid': 'tg-20'}], 'next': None}
+        with patch.object(de, '_connect', return_value=(ADDRESS, PER_REQUEST, bearer_client(), WHITELIST)):
+            with dry_run() as recorded:
+                de.delete_topic(ADDRESS, 'de-lab', 'de-lab-broker', 'de-main')
+                de.delete_schema(ADDRESS, 'de-lab', 'de-lab-broker', 'de_schema')
+        self.assertEqual(recorded, [
+            {
+                'method': 'DELETE',
+                'path': '/api/latest/topics/',
+                'body': {'tenant_id': 20, 'database_name': 'de-lab-broker', 'name': 'de-main'},
+            },
+            {
+                'method': 'DELETE',
+                'path': '/api/latest/schemas/',
+                'body': {'tenant_id': 20, 'database_name': 'de-lab-broker', 'name': 'de_schema'},
+            },
+        ])
+
+    def test_delete_tenant_and_refuse_default(self):
+        from vast_admin_mcp import create_functions
+        self.vms.routes[('GET', '/tenants/')] = {'results': [{'id': 39, 'name': 'de-lab'}], 'next': None}
+        p1, p2, p3, p4 = self._patch_create(create_functions)
+        with self.assertRaises(ValueError):
+            create_functions.delete_tenant(ADDRESS, 'default')
+        with p1, p2, p3, p4, dry_run() as recorded:
+            create_functions.delete_tenant(ADDRESS, 'de-lab', force=True)
+        self.assertEqual(recorded, [{
+            'method': 'DELETE',
+            'path': '/api/latest/tenants/39/',
+            'body': {'force': True},
+        }])
+
 
 # --- MCP registration -----------------------------------------------------------------------------
 
@@ -542,7 +576,8 @@ NEW_READ_TOOLS = {'whoami_vast', 'dataengine_status_vast', 'list_dataengine_kube
 NEW_WRITE_TOOLS = {'create_group_vast', 'delete_groups_vast', 'enable_dataengine_vast', 'create_dataengine_mtls_vast',
                    'register_kubernetes_cluster_vast', 'register_container_registry_vast',
                    'delete_dataengine_kubernetes_clusters_vast', 'delete_dataengine_container_registries_vast',
-                   'delete_dataengine_mtls_vast', 'create_topic_vast'}
+                   'delete_dataengine_mtls_vast', 'create_topic_vast', 'delete_topic_vast',
+                   'delete_schema_vast', 'delete_tenant_vast'}
 
 
 class TestRegistration(unittest.TestCase):

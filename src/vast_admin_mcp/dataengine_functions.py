@@ -292,3 +292,67 @@ def create_topic(
         'Partitions': row.get('topic_partitions', payload['topic_partitions']),
         'Retention (ms)': row.get('retention_ms', payload['retention_ms']),
     }
+
+
+def delete_topic(
+    cluster: str,
+    tenant: str,
+    database_name: str,
+    name: str,
+) -> str:
+    """Delete a Kafka / Event Broker topic from a tenant's broker bucket."""
+    if not database_name or not str(database_name).strip():
+        raise ValueError("database_name (broker bucket name) is required")
+    if not name or not str(name).strip():
+        raise ValueError("name is required")
+
+    cluster_address, cluster_info, client, whitelist = _connect(cluster)
+    if 'delete' not in (whitelist.get('topics') or []):
+        raise ValueError("Access denied: HTTP method 'DELETE' is not allowed for endpoint 'topics'.")
+    t = resolve_tenant(client, cluster_address, cluster_info, tenant, whitelist)
+    payload: Dict[str, Any] = {
+        'tenant_id': t['id'],
+        'database_name': str(database_name).strip(),
+        'name': str(name).strip(),
+    }
+    logging.info(
+        f"Deleting Event Broker topic name={payload['name']} database={payload['database_name']} "
+        f"tenant={t['name']} on {cluster_address}"
+    )
+    send_write(client, 'topics', 'delete', params=payload, target=t)
+    return (
+        f"Deleted Event Broker topic {payload['name']} from database={payload['database_name']} "
+        f"tenant={t['name']} on cluster={cluster_address}"
+    )
+
+
+def delete_schema(
+    cluster: str,
+    tenant: str,
+    database_name: str,
+    name: str,
+) -> str:
+    """Delete a VastDB schema inside a tenant's database / broker bucket."""
+    if not database_name or not str(database_name).strip():
+        raise ValueError("database_name (broker bucket name) is required")
+    if not name or not str(name).strip():
+        raise ValueError("name (schema name) is required")
+
+    cluster_address, cluster_info, client, whitelist = _connect(cluster)
+    if 'delete' not in (whitelist.get('schemas') or []):
+        raise ValueError("Access denied: HTTP method 'DELETE' is not allowed for endpoint 'schemas'.")
+    t = resolve_tenant(client, cluster_address, cluster_info, tenant, whitelist)
+    payload: Dict[str, Any] = {
+        'tenant_id': t['id'],
+        'database_name': str(database_name).strip(),
+        'name': str(name).strip(),
+    }
+    logging.info(
+        f"Deleting VastDB schema name={payload['name']} database={payload['database_name']} "
+        f"tenant={t['name']} on {cluster_address}"
+    )
+    send_write(client, 'schemas', 'delete', params=payload, target=t)
+    return (
+        f"Deleted VastDB schema {payload['name']} from database={payload['database_name']} "
+        f"tenant={t['name']} on cluster={cluster_address}"
+    )
