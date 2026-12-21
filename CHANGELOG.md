@@ -2,11 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-21
 
 ### Added
 
 - **Helm chart** -- `deploy/helm/vast-admin-mcp` deploys the server from the published image: `config.json` from values with `env:`/`k8s:` secret references, bearer token generated on first install (or from an existing Secret), OAuth or no client auth, per-user (`per_request`) clusters with `VAST_ADMIN_MCP_SIGN_IN_URL_HOSTS`, read-write switch, Ingress or Gateway API `HTTPRoute`, NetworkPolicy, in-pod HTTPS, list/view template overrides and a `helm test` health check. The pod runs as non-root with a read-only root filesystem. Guide: [deploy/helm/vast-admin-mcp/README.md](deploy/helm/vast-admin-mcp/README.md).
+- **Performance time-series JSON** -- `list_performance_graph_vast` returns compact downsampled timestamped series points (`include_series`, default true; `max_points` clamped to 2..200) and supports `format='json'` to skip matplotlib PNG generation so MCP clients can render native charts from VMS data.
+- **DataEngine tenant setup parameters** -- optional create/modify fields for DataEngine-ready tenants and related objects: `create_tenant_vast` / `modify_tenant_vast` (`local_provider`, `application_users_group_name`, AD login / tenant admins, DataEngine RBAC flags, optional `client_ip_ranges`), `create_user_vast` (`gids`, `leading_gid`, bucket permissions), `create_vippool_vast` (`domain_name`), `create_viewpolicy_vast` (`s3_visibility_groups`), and `create_view_vast` Kafka unencrypted 9092 flags.
+- **Event Broker topic tools** -- `list_topics_vast`, `create_topic_vast`, and `delete_topic_vast` for Kafka / Event Broker topics; `delete_schema_vast` for VastDB schema teardown. Whitelist adds `topics` (GET/POST/DELETE) and `schemas` (GET/DELETE).
+- **`delete_tenant_vast`** -- delete a tenant by name or id (refuses the default tenant). Whitelist allows `tenants` PATCH and DELETE in addition to POST.
+
+### Changed
+
+- **Blocking MCP tools** -- synchronous VMS tool handlers are offloaded to a worker thread pool so the event loop stays responsive under concurrent HTTP tool calls.
+- **DataEngine deletes** -- DELETE calls for DataEngine kubernetes now pass `tenant_guid` as required by the VMS API.
+
+### Fixed
+
+- **`modify_tenant_vast`** -- uses `PATCH /tenants/{id}/` via `send_write(client, 'tenants.<id>', 'patch')` so tenant updates hit the correct endpoint.
 
 ## [0.2.9] - 2026-11-23
 

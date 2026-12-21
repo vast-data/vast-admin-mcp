@@ -321,7 +321,7 @@ helm upgrade vast-admin-mcp deploy/helm/vast-admin-mcp -n vast-admin-mcp -f my-v
 
 # a specific server version
 helm upgrade vast-admin-mcp deploy/helm/vast-admin-mcp -n vast-admin-mcp -f my-values.yaml \
-  --set image.tag=0.2.9 --wait
+  --set image.tag=0.3.0 --wait
 
 helm uninstall vast-admin-mcp -n vast-admin-mcp
 ```
@@ -339,7 +339,7 @@ make build-docker      # builds the wheel into dist/, then the image
 ```yaml
 image:
   repository: registry.example.com/vast-admin-mcp
-  tag: "0.2.9"
+  tag: "0.3.0"
 imagePullSecrets: [{name: my-registry-secret}]
 ```
 
