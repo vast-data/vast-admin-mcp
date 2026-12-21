@@ -1,0 +1,155 @@
+# vast-admin-mcp Helm values. Every setting has a default here.
+# Required: at least one entry in `clusters`. With the default auth (bearer), a token is generated
+# on first install unless you supply one (see `auth.bearer`).
+
+image:
+  repository: docker.io/vastdataorg/vast-admin-mcp
+  tag: ""                        # default: the chart's appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []             # e.g. [{name: my-registry-secret}]
+
+nameOverride: ""
+fullnameOverride: ""
+
+# --- Server mode -----------------------------------------------------------------------------------
+# readWrite: false lists only read tools. true also registers the create/delete tools; the VAST
+# user's own role still decides what a write may do.
+readWrite: false
+debug: false                     # log debug messages
+port: 8000                       # container port
+path: /mcp/                      # MCP endpoint path; health is always /health
+
+# --- VAST clusters (config.json "clusters") -------------------------------------------------------
+# Rendered as-is into config.json. Reference secrets instead of writing them here:
+#   "env:VAR"                    an environment variable (see `credentials` below)
+#   "k8s:<ns>/<secret>/<key>"    read from the Kubernetes API (needs `rbac.secretReader`)
+# Per-user mode (auth_method: per_request) stores no credentials at all; each request carries the
+# caller's VMS token in X-VAST-Bearer. See docs/per-request-auth.md.
+clusters:
+  - cluster: vms.example.com     # VMS address
+    cluster_name: cluster1
+    username: admin
+    password: env:VMS1_PASSWORD
+    tenant: default
+    user_type: SUPER_ADMIN
+  # - cluster: vms2.example.com
+  #   cluster_name: cluster2
+  #   auth_method: per_request
+  #   user_type: SUPER_ADMIN
+  #   tenant: ""
+
+# Extra top-level config.json keys merged in, e.g. {capacity_unit_base: 1024}.
+extraConfig: {}
+
+# --- Credentials referenced as env:VAR --------------------------------------------------------------
+# Every key of the Secret becomes an environment variable of the same name, so keys must be valid
+# variable names (VMS1_PASSWORD, not vms1-password).
+credentials:
+  existingSecret: ""             # use a Secret you manage (recommended)
+  values: {}                     # or let the chart create one: {VMS1_PASSWORD: "..."}
+
+# Lets the pod read one or more Secrets in its own namespace, for "k8s:" references.
+rbac:
+  secretReader:
+    enabled: false
+    secretNames: []              # resourceNames the Role allows, e.g. [vast-admin-mcp-secrets]
+
+# --- HTTP authentication of MCP clients -----------------------------------------------------------
+auth:
+  type: bearer                   # bearer | oauth | none
+  bearer:
+    existingSecret: ""           # Secret holding the token
+    existingSecretKey: token
+    token: ""                    # or set the token here; empty and no existingSecret = generate one
+  # type: oauth: copied into config.json http_server.auth. Keep client_secret as an env: or k8s:
+  # reference. Keys: provider, client_id, client_secret, base_url, oidc_issuer, jwks_url, issuer,
+  # audience, authorization_url, ... (see the project README).
+  oauth: {}
+
+# Hostnames allowed in a gateway's X-VAST-Sign-In-URL header (per-user mode). Empty = any https host.
+signInUrlHosts: []
+
+# --- Generated graphs (/graphs/<file>.png) --------------------------------------------------------
+graphs:
+  publicBaseUrl: ""              # base URL put in graph links, e.g. https://mcp.example.com
+  disableAuth: false             # serve graph links without the bearer token (http_server.disable_output_auth)
+
+# --- List / view template overrides ---------------------------------------------------------------
+templates:
+  listModifications: ""          # YAML, same format as mcp_list_template_modifications.yaml
+  viewTemplates: ""              # JSON, same format as view_templates.json
+
+# --- HTTPS inside the pod (optional; usually TLS ends at the Ingress or Gateway) -------------------
+tls:
+  enabled: false
+  secretName: ""                 # kubernetes.io/tls Secret with tls.crt and tls.key
+
+extraEnv: []                     # e.g. [{name: HTTPS_PROXY, value: http://proxy:3128}]
+extraEnvFrom: []
+extraVolumes: []
+extraVolumeMounts: []
+
+# --- Pod ------------------------------------------------------------------------------------------
+# Keep 1 replica: MCP sessions live in the pod's memory. More replicas need session affinity.
+replicaCount: 1
+podAnnotations: {}
+podLabels: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile: {type: RuntimeDefault}
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: [ALL]}
+resources:
+  requests: {cpu: 100m, memory: 256Mi}
+  limits: {memory: 1Gi}
+# /health shares the event loop with tool calls, so a slow VMS call can delay it. Generous timeouts
+# keep the pod in the Service during long calls.
+probes:
+  readiness: {initialDelaySeconds: 5, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 6}
+  liveness: {initialDelaySeconds: 20, periodSeconds: 30, timeoutSeconds: 10, failureThreshold: 5}
+homeSizeLimit: 512Mi             # emptyDir for $HOME/.vast-admin-mcp (config copy, logs, graphs)
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+service:
+  type: ClusterIP                # ClusterIP | NodePort | LoadBalancer
+  port: 8000
+  nodePort: null                 # with type NodePort, e.g. 30800
+  annotations: {}
+
+# --- Exposure: Ingress or Gateway API HTTPRoute (pick one, or neither) ----------------------------
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  # nginx example for long tool calls and streamed answers:
+  #   nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+  #   nginx.ingress.kubernetes.io/proxy-buffering: "off"
+  hosts:
+    - host: mcp.example.com
+      paths: [{path: /, pathType: Prefix}]
+  tls: []                        # e.g. [{secretName: mcp-tls, hosts: [mcp.example.com]}]
+
+httpRoute:
+  enabled: false
+  annotations: {}
+  parentRefs: []                 # e.g. [{name: my-gateway, namespace: gateway-system, sectionName: https}]
+  hostnames: []                  # e.g. [mcp.example.com]
+  timeouts: {}                   # e.g. {request: 600s}
+
+# Restrict which pods and addresses can reach the server. Recommended in per-user mode, where only
+# the gateway should call it.
+networkPolicy:
+  enabled: false
+  from: []                       # NetworkPolicyPeer list, e.g. [{podSelector: {matchLabels: {app: my-gateway}}}]

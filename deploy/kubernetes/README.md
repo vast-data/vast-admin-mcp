@@ -1,5 +1,7 @@
 # Kubernetes / OpenShift Deployment Guide
 
+> A Helm chart is also available in [`../helm/vast-admin-mcp`](../helm/vast-admin-mcp/README.md). It generates the config from values, runs the pod as non-root and supports Ingress, Gateway API and per-user credentials.
+
 This directory contains Kubernetes manifests and helper scripts for deploying VAST Admin MCP Server on Kubernetes or OpenShift clusters.
 
 ## Overview

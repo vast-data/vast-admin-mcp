@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "vast-admin-mcp.fullname" . }}
+  labels:
+    {{- include "vast-admin-mcp.labels" . | nindent 4 }}
+data:
+  config.json: |
+    {{- include "vast-admin-mcp.config" . | nindent 4 }}
+  {{- with .Values.templates.listModifications }}
+  mcp_list_template_modifications.yaml: |
+    {{- . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.templates.viewTemplates }}
+  view_templates.json: |
+    {{- . | nindent 4 }}
+  {{- end }}
