@@ -2117,6 +2117,154 @@ def _process_performance_graph_stats(
     return result
 
 
+def _format_series_timestamp(ts_val: Any) -> str:
+    """Normalize a VMS timestamp (epoch sec/ms or ISO string) to ISO-8601 UTC."""
+    if isinstance(ts_val, (int, float)) and np.isfinite(ts_val):
+        secs = float(ts_val) / 1000.0 if abs(float(ts_val)) >= 1e11 else float(ts_val)
+        return datetime.fromtimestamp(secs, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if isinstance(ts_val, str):
+        s = ts_val.strip()
+        if s.endswith("+00:00"):
+            return s[:-6] + "Z"
+        return s
+    return str(ts_val)
+
+
+def _downsample_points(points: List[Dict[str, Any]], max_points: int) -> List[Dict[str, Any]]:
+    """Evenly downsample a chronologically ordered point list while preserving first and last points."""
+    cap = max(2, min(int(max_points), 200))
+    n = len(points)
+    if n <= cap:
+        return points
+    indices = [round(i * (n - 1) / (cap - 1)) for i in range(cap)]
+    seen = set()
+    out = []
+    for idx in indices:
+        if idx not in seen:
+            seen.add(idx)
+            out.append(points[idx])
+    return out
+
+
+def _extract_performance_time_series(
+    data_points: List[List],
+    prop_list_response: List[str],
+    monitor_prop_list: List[str],
+    instance_data: Dict[int, str],
+    max_points: int = 30,
+) -> Dict[str, Any]:
+    """Extract compact, downsampled timestamped series from raw monitor query data points.
+
+    Args:
+        data_points: Raw rows [timestamp, object_id, metric1, metric2, ...].
+        prop_list_response: Property names returned by VMS (index 0=timestamp, 1=object_id).
+        monitor_prop_list: Property names configured on the monitor.
+        instance_data: Map of object_id -> instance display name.
+        max_points: Maximum points per metric series (clamped to 2..200).
+
+    Returns:
+        Dict with ``max_points``, ``summary`` (``{"metrics": [...]}``), and optional
+        per-instance ``instances`` when multiple distinct object IDs are present.
+    """
+    cap = max(2, min(int(max_points), 200))
+    prop_to_index: Dict[str, int] = {}
+    for i, prop_name in enumerate(prop_list_response[2:], start=2):
+        for monitor_prop in monitor_prop_list:
+            if monitor_prop in prop_to_index:
+                continue
+            if prop_name == monitor_prop:
+                prop_to_index[monitor_prop] = i
+                break
+            monitor_prop_parts = monitor_prop.split(',')
+            prop_name_parts = prop_name.split(',')
+            if monitor_prop_parts and prop_name_parts:
+                if monitor_prop_parts[-1] == prop_name_parts[-1]:
+                    prop_to_index[monitor_prop] = i
+                    break
+                if monitor_prop_parts[-1] in prop_name or prop_name_parts[-1] in monitor_prop:
+                    prop_to_index[monitor_prop] = i
+                    break
+
+    if not prop_to_index or not data_points:
+        return {"max_points": cap, "summary": {"metrics": []}}
+
+    unique_object_ids: List[int] = []
+    seen_oids = set()
+    for dp in data_points:
+        if len(dp) > 1:
+            try:
+                oid = int(dp[1])
+                if oid not in seen_oids:
+                    seen_oids.add(oid)
+                    unique_object_ids.append(oid)
+            except (ValueError, TypeError):
+                continue
+
+    def _build_metrics_for_rows(rows: List[List]) -> List[Dict[str, Any]]:
+        metrics_out: List[Dict[str, Any]] = []
+        for monitor_prop in monitor_prop_list:
+            if monitor_prop not in prop_to_index:
+                continue
+            prop_idx = prop_to_index[monitor_prop]
+            # Aggregate values per timestamp (preserves exact order when sorted by timestamp key)
+            by_ts: Dict[str, List[float]] = {}
+            for dp in rows:
+                if len(dp) <= prop_idx:
+                    continue
+                try:
+                    val = float(dp[prop_idx])
+                    if not np.isfinite(val):
+                        continue
+                except (ValueError, TypeError):
+                    continue
+                ts_iso = _format_series_timestamp(dp[0])
+                by_ts.setdefault(ts_iso, []).append(val)
+
+            if not by_ts:
+                continue
+
+            ordered = [
+                {"ts": ts, "value": float(np.mean(vals))}
+                for ts, vals in sorted(by_ts.items(), key=lambda kv: kv[0])
+            ]
+            metrics_out.append({
+                "metric_name": _extract_metric_label(monitor_prop),
+                "prop": monitor_prop,
+                "total_points": len(ordered),
+                "points": _downsample_points(ordered, cap),
+            })
+        return metrics_out
+
+    result: Dict[str, Any] = {
+        "max_points": cap,
+        "summary": {
+            "metrics": _build_metrics_for_rows(data_points),
+        },
+    }
+
+    if len(unique_object_ids) > 1:
+        instances_series = []
+        for oid in unique_object_ids:
+            inst_rows = []
+            for dp in data_points:
+                if len(dp) > 1:
+                    try:
+                        if int(dp[1]) == oid:
+                            inst_rows.append(dp)
+                    except (ValueError, TypeError):
+                        continue
+            inst_metrics = _build_metrics_for_rows(inst_rows)
+            if inst_metrics:
+                instances_series.append({
+                    "instance_name": instance_data.get(oid, f"Unknown-{oid}"),
+                    "metrics": inst_metrics,
+                })
+        if instances_series:
+            result["instances"] = instances_series
+
+    return result
+
+
 def _create_performance_graph(
     data_points: List[List],
     prop_list_response: List[str],
@@ -2535,7 +2683,9 @@ def list_performance_graph(
     timeframe: Optional[str] = None,
     instances: Optional[str] = None,
     object_name: Optional[str] = None,
-    format: str = "png"
+    format: str = "png",
+    include_series: bool = True,
+    max_points: int = 30,
 ) -> Dict[str, Any]:
     """
     Generate a time-series performance graph using a predefined VAST monitor.
@@ -2580,8 +2730,9 @@ def list_performance_graph(
         raise ValueError("monitor_name parameter is required")
     
     # Validate format
-    if format.lower() != 'png':
-        raise ValueError(f"format must be 'png'. Got: {format}")
+    format_lower = (format or 'png').lower()
+    if format_lower not in ('png', 'json'):
+        raise ValueError(f"format must be 'png' or 'json'. Got: {format}")
     
     config = load_config()
     
@@ -2709,6 +2860,39 @@ def list_performance_graph(
             else:
                 instance_data[obj['id']] = obj['name']
         
+        # Get instance names that were plotted
+        plotted_instances = [instance_data.get(oid, f"Unknown-{oid}") for oid in object_ids if oid in instance_data]
+        
+        # Calculate statistics
+        statistics = _process_performance_graph_stats(
+            data_points=data_points,
+            prop_list_response=prop_list_response,
+            monitor_prop_list=monitor_prop_list,
+            instance_data=instance_data,
+            object_ids=object_ids
+        )
+
+        series_data = (
+            _extract_performance_time_series(
+                data_points=data_points,
+                prop_list_response=prop_list_response,
+                monitor_prop_list=monitor_prop_list,
+                instance_data=instance_data,
+                max_points=max_points,
+            )
+            if include_series or format_lower == 'json'
+            else None
+        )
+
+        if format_lower == 'json':
+            return {
+                'monitor_name': monitor_name,
+                'timeframe': timeframe,
+                'instances': plotted_instances,
+                'statistics': statistics,
+                'series': series_data,
+            }
+
         # Ensure graph temp directory exists
         os.makedirs(GRAPH_TEMP_DIR, exist_ok=True)
         
@@ -2736,25 +2920,13 @@ def list_performance_graph(
             cluster_name=cluster_name
         )
         
-        # Get instance names that were plotted
-        plotted_instances = [instance_data.get(oid, f"Unknown-{oid}") for oid in object_ids if oid in instance_data]
-        
-        # Calculate statistics
-        statistics = _process_performance_graph_stats(
-            data_points=data_points,
-            prop_list_response=prop_list_response,
-            monitor_prop_list=monitor_prop_list,
-            instance_data=instance_data,
-            object_ids=object_ids
-        )
-        
         # Convert Docker container path to host path if running in Docker
         host_file_path = convert_docker_path_to_host(file_path)
         
         # Create resource URI using host path
         resource_uri = f"file://{host_file_path}"
         
-        return {
+        result: Dict[str, Any] = {
             'resource_uri': resource_uri,
             'file_path': host_file_path,
             'monitor_name': monitor_name,
@@ -2763,6 +2935,9 @@ def list_performance_graph(
             'statistics': statistics,
             'display_note': 'Please display the graph image using the resource_uri. The graph visualizes performance metrics over time.'
         }
+        if series_data is not None:
+            result['series'] = series_data
+        return result
         
     except Exception as e:
         logging.error(f"Failed to generate performance graph for monitor '{monitor_name}' on {cluster_address}. Error: {e}")
