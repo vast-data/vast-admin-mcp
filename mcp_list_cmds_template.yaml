@@ -28,7 +28,7 @@
 api_whitelist:
   # Core cluster endpoints
   - clusters
-  - tenants: [post]  # GET + POST for create; delete intentionally not allowed
+  - tenants: [post, patch, delete]  # GET + POST for create + PATCH for modify_tenant_vast + DELETE for delete_tenant_vast
   - cnodes
   - dnodes
   - eboxes
@@ -81,6 +81,8 @@ api_whitelist:
 
   # DataEngine tenant setup: provisioning, mTLS credentials, Kubernetes clusters, container registries
   - dataengine: [post, delete]  # Allows all sub-endpoints like dataengine.setup-provisioning
+  - topics: [post, delete]  # GET + POST + DELETE for DataEngine event broker topics
+  - schemas: [delete]  # GET + DELETE for VastDB schemas during DataEngine teardown
 
 # ============================================================================
 # Variables Section

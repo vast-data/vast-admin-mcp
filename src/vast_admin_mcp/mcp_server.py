@@ -1,5 +1,8 @@
 """MCP server tools for vast-admin-mcp."""
 
+import asyncio
+import functools
+import inspect
 import json
 import logging
 import os
@@ -17,6 +20,39 @@ try:
     STARLETTE_AVAILABLE = True
 except ImportError:
     STARLETTE_AVAILABLE = False
+
+
+def _install_threadpool_tool_offload(mcp: FastMCP) -> None:
+    """Wrap ``mcp.tool`` so blocking synchronous VMS tool handlers run in worker threads.
+
+    Tool handlers in ``mcp_server.py`` (static, dynamic, merged, and write tools) perform
+    synchronous HTTP calls via ``vastpy`` / ``requests``. Running them directly on uvicorn's
+    asyncio event loop serializes concurrent tool calls and starves ``GET /health`` liveness
+    probes. Offloading each tool invocation via ``asyncio.to_thread`` keeps the event loop
+    responsive while preserving ``contextvars`` (e.g. FastMCP's per-request HTTP headers)
+    and exact tool signatures for FastMCP schema generation.
+    """
+    orig_tool = mcp.tool
+
+    def _wrap_func(fn):
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def _offloaded(*args, **kwargs):
+                return await asyncio.to_thread(lambda: asyncio.run(fn(*args, **kwargs)))
+        else:
+            @functools.wraps(fn)
+            async def _offloaded(*args, **kwargs):
+                return await asyncio.to_thread(fn, *args, **kwargs)
+        _offloaded.__signature__ = inspect.signature(fn)
+        return _offloaded
+
+    def _offloaded_tool(*d_args, **d_kwargs):
+        if len(d_args) == 1 and callable(d_args[0]) and not d_kwargs:
+            return orig_tool(_wrap_func(d_args[0]))
+        inner = orig_tool(*d_args, **d_kwargs)
+        return lambda fn: inner(_wrap_func(fn))
+
+    mcp.tool = _offloaded_tool  # type: ignore[method-assign]
 
 
 def _make_result(data: Any) -> ToolResult:
@@ -104,7 +140,7 @@ if True:  # Always import, but only register when read_write=True
     try:
         from .create_functions import (
             create_view, create_view_from_template, create_snapshot, create_clone, create_quota,
-            create_support_bundle, create_tenant, create_vippool, create_user, create_viewpolicy,
+            create_support_bundle, create_tenant, modify_tenant, create_vippool, create_user, create_viewpolicy,
             create_s3_key, create_group,
         )
         from .dataengine_functions import enable_dataengine
@@ -119,6 +155,7 @@ if True:  # Always import, but only register when read_write=True
         create_quota = None
         create_support_bundle = None
         create_tenant = None
+        modify_tenant = None
         create_vippool = None
         create_user = None
         create_viewpolicy = None
@@ -315,6 +352,7 @@ def start_mcp(
         ]
     
     mcp = FastMCP("VAST Admin MCP Server", auth=auth)
+    _install_threadpool_tool_offload(mcp)
     
     # Add health check endpoint for HTTP transport
     if transport != "stdio" and STARLETTE_AVAILABLE:
@@ -1018,6 +1056,17 @@ def start_mcp(
         """
         from .dataengine_functions import list_dataengine
         return _make_result(list_dataengine('mtls', cluster=cluster, tenant=tenant))
+
+    @mcp.tool(name="list_topics_vast", description="List Event Broker (Kafka) topics for a tenant and optional broker bucket")
+    async def list_topics_mcp(cluster: str, tenant: str, database_name: str = ''):
+        """
+        Args:
+            cluster: Cluster address or name. Required.
+            tenant: Tenant name. Required.
+            database_name: Optional broker bucket / database name to filter by.
+        """
+        from .dataengine_functions import list_topics
+        return _make_result(list_topics(cluster=cluster, tenant=tenant, database_name=database_name or None))
         import traceback
         logging.debug(traceback.format_exc())
 
@@ -1593,6 +1642,9 @@ def start_mcp(
             qos_policy: str = '',
             kafka_vip_pools: str = '',
             name: str = '',
+            is_kafka_unencrypted_conn_allowed: Optional[bool] = None,
+            kafka_unencrypted_auth_mechanism: str = '',
+            kafka_is_authorization_required: Optional[bool] = None,
             dry_run: bool = False,
         ):
             """
@@ -1611,6 +1663,9 @@ def start_mcp(
                 qos_policy: QoS policy name that can help manage performance for the view.
                 kafka_vip_pools: Comma-separated VIP pool names or ids. Required when KAFKA is enabled.
                 name: Optional view name.
+                is_kafka_unencrypted_conn_allowed: Optional boolean to allow plaintext Kafka on port 9092 (lab DataEngine broker).
+                kafka_unencrypted_auth_mechanism: Optional auth mechanism for unencrypted Kafka (e.g. "NONE").
+                kafka_is_authorization_required: Optional boolean to disable/enable Kafka authorization checks.
                 dry_run: When true, send nothing: return the requests this would send (secrets masked).
             Returns:
                 A list of client paths for the new view for the specified protocols. each item in the list will be a dictionary containing protocol and client path.
@@ -1631,6 +1686,9 @@ def start_mcp(
                     qos_policy=qos_policy or None,
                     kafka_vip_pools=kafka_vip_pools or None,
                     name=name or None,
+                    is_kafka_unencrypted_conn_allowed=is_kafka_unencrypted_conn_allowed,
+                    kafka_unencrypted_auth_mechanism=kafka_unencrypted_auth_mechanism or None,
+                    kafka_is_authorization_required=kafka_is_authorization_required,
                 )
                 return _make_result(paths)
             except Exception as e:
@@ -1918,11 +1976,18 @@ def start_mcp(
                 logging.error(f"Error creating support bundle: {e}")
                 raise
 
-        @mcp.tool(name="create_tenant_vast", description="Create a VAST tenant with client IP ranges")
+        @mcp.tool(name="create_tenant_vast", description="Create a VAST tenant with optional client IP ranges, AD tenant login, tenant admins group, and DataEngine RBAC")
         async def create_tenant_mcp(
             cluster: str,
             name: str,
-            client_ip_ranges: str,
+            client_ip_ranges: str = '',
+            local_provider: str = '',
+            application_users_group_name: str = '',
+            ad_provider_id: int = 0,
+            login_name_primary_provider: str = '',
+            tenant_admins_group_name: str = '',
+            data_engine_role_enabled: Optional[bool] = None,
+            data_engine_s3_policy_enabled: Optional[bool] = None,
             dry_run: bool = False,
         ):
             """
@@ -1931,8 +1996,15 @@ def start_mcp(
             Args:
                 cluster: Cluster address or name. Required.
                 name: Tenant name. Required.
-                client_ip_ranges: Comma-separated IP or start-end ranges
-                    (e.g. "10.0.0.1,10.0.0.10-10.0.0.20"). Required.
+                client_ip_ranges: Optional comma-separated IP or start-end ranges
+                    (e.g. "10.0.0.1,10.0.0.10-10.0.0.20").
+                local_provider: Optional local provider name or id (e.g. "1" or "default").
+                application_users_group_name: Optional non-cluster-admin app group name granted DataEngine access.
+                ad_provider_id: Optional Active Directory provider numeric id to attach (e.g. 1).
+                login_name_primary_provider: Optional primary login provider (e.g. "AD", "LOCAL", "NONE").
+                tenant_admins_group_name: Optional AD/LDAP group name for tenant admins (e.g. "octo").
+                data_engine_role_enabled: Optional bool to auto-create tenant-aware VMS Role data-engine-<tenant>.
+                data_engine_s3_policy_enabled: Optional bool to auto-create reserved Identity Policy data-engine-<tenant>.
                 dry_run: When true, send nothing: return the requests this would send (secrets masked).
             """
             if not read_write:
@@ -1941,11 +2013,68 @@ def start_mcp(
                 result = _run_write(dry_run, create_tenant,
                     cluster=cluster,
                     name=name,
-                    client_ip_ranges=client_ip_ranges,
+                    client_ip_ranges=client_ip_ranges or None,
+                    local_provider=local_provider or None,
+                    application_users_group_name=application_users_group_name or None,
+                    ad_provider_id=ad_provider_id or None,
+                    login_name_primary_provider=login_name_primary_provider or None,
+                    tenant_admins_group_name=tenant_admins_group_name or None,
+                    data_engine_role_enabled=data_engine_role_enabled,
+                    data_engine_s3_policy_enabled=data_engine_s3_policy_enabled,
                 )
                 return _make_result(result)
             except Exception as e:
                 logging.error(f"Error creating tenant: {e}")
+                raise
+
+        @mcp.tool(name="modify_tenant_vast", description="Modify an existing VAST tenant's AD tenant login, tenant admins group, DataEngine RBAC, or client IP ranges")
+        async def modify_tenant_mcp(
+            cluster: str,
+            name: str,
+            client_ip_ranges: str = '',
+            local_provider: str = '',
+            application_users_group_name: str = '',
+            ad_provider_id: int = 0,
+            login_name_primary_provider: str = '',
+            tenant_admins_group_name: str = '',
+            data_engine_role_enabled: Optional[bool] = None,
+            data_engine_s3_policy_enabled: Optional[bool] = None,
+            dry_run: bool = False,
+        ):
+            """
+            Modify an existing tenant on a VAST cluster (PATCH /tenants/{id}).
+
+            Args:
+                cluster: Cluster address or name. Required.
+                name: Tenant name or numeric id. Required.
+                client_ip_ranges: Optional comma-separated IP or start-end ranges.
+                local_provider: Optional local provider name or id.
+                application_users_group_name: Optional non-cluster-admin app group name granted DataEngine access.
+                ad_provider_id: Optional Active Directory provider numeric id to attach (e.g. 1).
+                login_name_primary_provider: Optional primary login provider (e.g. "AD", "LOCAL", "NONE").
+                tenant_admins_group_name: Optional AD/LDAP group name for tenant admins (e.g. "octo").
+                data_engine_role_enabled: Optional bool to auto-create tenant-aware VMS Role data-engine-<tenant>.
+                data_engine_s3_policy_enabled: Optional bool to auto-create reserved Identity Policy data-engine-<tenant>.
+                dry_run: When true, send nothing: return the requests this would send.
+            """
+            if not read_write:
+                raise ValueError(readonly_error_msg)
+            try:
+                result = _run_write(dry_run, modify_tenant,
+                    cluster=cluster,
+                    name=name,
+                    client_ip_ranges=client_ip_ranges or None,
+                    local_provider=local_provider or None,
+                    application_users_group_name=application_users_group_name or None,
+                    ad_provider_id=ad_provider_id or None,
+                    login_name_primary_provider=login_name_primary_provider or None,
+                    tenant_admins_group_name=tenant_admins_group_name or None,
+                    data_engine_role_enabled=data_engine_role_enabled,
+                    data_engine_s3_policy_enabled=data_engine_s3_policy_enabled,
+                )
+                return _make_result(result)
+            except Exception as e:
+                logging.error(f"Error modifying tenant: {e}")
                 raise
 
         @mcp.tool(name="create_vippool_vast", description="Create a VAST VIP pool (supports tenantless pools)")
@@ -1961,6 +2090,7 @@ def start_mcp(
             port_membership: str = 'ALL',
             cnode_ids: str = '',
             enabled: bool = True,
+            domain_name: str = '',
             dry_run: bool = False,
         ):
             """
@@ -1980,6 +2110,7 @@ def start_mcp(
                 port_membership: Port membership. Defaults to ALL.
                 cnode_ids: Optional comma-separated cnode names or ids.
                 enabled: Whether the pool is enabled. Defaults to True.
+                domain_name: Optional DNS name for the VIP pool (only when cluster DNS is configured).
                 dry_run: When true, send nothing: return the requests this would send (secrets masked).
             """
             if not read_write:
@@ -1997,6 +2128,7 @@ def start_mcp(
                     port_membership=port_membership or 'ALL',
                     cnode_ids=cnode_ids or None,
                     enabled=enabled,
+                    domain_name=domain_name or '',
                 )
                 return _make_result(result)
             except Exception as e:
@@ -2009,6 +2141,10 @@ def start_mcp(
             name: str,
             uid: int,
             local_provider: str = '1',
+            gids: str = '',
+            leading_gid: Optional[int] = None,
+            allow_create_bucket: Optional[bool] = None,
+            allow_delete_bucket: Optional[bool] = None,
             dry_run: bool = False,
         ):
             """
@@ -2019,6 +2155,10 @@ def start_mcp(
                 name: User name. Required.
                 uid: Numeric user id. Required.
                 local_provider: Local provider name or id. Defaults to 1.
+                gids: Optional comma-separated numeric group IDs (e.g. "854321").
+                leading_gid: Optional primary/leading group GID.
+                allow_create_bucket: Optional boolean to allow S3 bucket creation.
+                allow_delete_bucket: Optional boolean to allow S3 bucket deletion.
                 dry_run: When true, send nothing: return the requests this would send (secrets masked).
             """
             if not read_write:
@@ -2029,6 +2169,10 @@ def start_mcp(
                     name=name,
                     uid=uid,
                     local_provider=local_provider or '1',
+                    gids=gids or None,
+                    leading_gid=leading_gid,
+                    allow_create_bucket=allow_create_bucket,
+                    allow_delete_bucket=allow_delete_bucket,
                 )
                 return _make_result(result)
             except Exception as e:
@@ -2047,6 +2191,7 @@ def start_mcp(
             allowed_characters: str = 'LCD',
             nfs_read_write: str = '*',
             s3_read_write: str = '*',
+            s3_visibility_groups: str = '',
             dry_run: bool = False,
         ):
             """
@@ -2063,6 +2208,7 @@ def start_mcp(
                 allowed_characters: Allowed characters mode. Defaults to LCD.
                 nfs_read_write: Comma-separated NFS RW hosts. Defaults to *.
                 s3_read_write: Comma-separated S3 RW principals. Defaults to *.
+                s3_visibility_groups: Optional comma-separated group names granted S3 bucket-listing visibility.
                 dry_run: When true, send nothing: return the requests this would send (secrets masked).
             """
             if not read_write:
@@ -2079,6 +2225,7 @@ def start_mcp(
                     allowed_characters=allowed_characters or 'LCD',
                     nfs_read_write=nfs_read_write or '*',
                     s3_read_write=s3_read_write or '*',
+                    s3_visibility_groups=s3_visibility_groups or None,
                 )
                 return _make_result(result)
             except Exception as e:
@@ -2158,6 +2305,121 @@ def start_mcp(
             except Exception as e:
                 logging.error(f"Error creating group: {e}")
                 raise
+
+        @mcp.tool(name="create_topic_vast", description="Create an Event Broker (Kafka) topic in a tenant's broker bucket")
+        async def create_topic_mcp(
+            cluster: str,
+            tenant: str,
+            database_name: str,
+            name: str,
+            topic_partitions: int = 3,
+            retention_ms: int = 21600000,
+            dry_run: bool = False,
+        ):
+            """
+            Create an Event Broker topic (e.g. default or dead-letter topic before enabling DataEngine).
+
+            Args:
+                cluster: Cluster address or name. Required.
+                tenant: Tenant name. Required.
+                database_name: Broker S3 bucket / database name. Required.
+                name: Unique topic name. Required.
+                topic_partitions: Partition count (recommended: number of CNodes, default 3).
+                retention_ms: Message retention in milliseconds (default 21600000 = 6 hours).
+                dry_run: When true, send nothing: return the requests this would send.
+            """
+            if not read_write:
+                raise ValueError(readonly_error_msg)
+            from .dataengine_functions import create_topic
+            return _make_result(_run_write(dry_run, create_topic,
+                cluster=cluster,
+                tenant=tenant,
+                database_name=database_name,
+                name=name,
+                topic_partitions=topic_partitions,
+                retention_ms=retention_ms,
+            ))
+
+        @mcp.tool(name="delete_topic_vast", description="Delete an Event Broker (Kafka) topic from a tenant's broker bucket")
+        async def delete_topic_mcp(
+            cluster: str,
+            tenant: str,
+            database_name: str,
+            name: str,
+            dry_run: bool = False,
+        ):
+            """
+            Delete an Event Broker (Kafka) topic from a tenant's broker bucket. Requires --read-write.
+
+            Args:
+                cluster: Cluster address or name. Required.
+                tenant: Tenant name. Required.
+                database_name: Broker S3 bucket / database name. Required.
+                name: Topic name to delete. Required.
+                dry_run: When true, send nothing: return the requests this would send.
+            """
+            if not read_write:
+                raise ValueError(readonly_error_msg)
+            from .dataengine_functions import delete_topic
+            return _make_result(_run_write(dry_run, delete_topic,
+                cluster=cluster,
+                tenant=tenant,
+                database_name=database_name,
+                name=name,
+            ))
+
+        @mcp.tool(name="delete_schema_vast", description="Delete a VastDB schema from a tenant's database / broker bucket")
+        async def delete_schema_mcp(
+            cluster: str,
+            tenant: str,
+            database_name: str,
+            name: str,
+            dry_run: bool = False,
+        ):
+            """
+            Delete a VastDB schema from a tenant's database / broker bucket (e.g. before deleting a broker view). Requires --read-write.
+
+            Args:
+                cluster: Cluster address or name. Required.
+                tenant: Tenant name. Required.
+                database_name: Broker S3 bucket / database name. Required.
+                name: Schema name to delete. Required.
+                dry_run: When true, send nothing: return the requests this would send.
+            """
+            if not read_write:
+                raise ValueError(readonly_error_msg)
+            from .dataengine_functions import delete_schema
+            return _make_result(_run_write(dry_run, delete_schema,
+                cluster=cluster,
+                tenant=tenant,
+                database_name=database_name,
+                name=name,
+            ))
+
+        @mcp.tool(name="delete_tenant_vast", description="Delete a VAST tenant by name or id (refuses default tenant)")
+        async def delete_tenant_mcp(
+            cluster: str,
+            name: str,
+            force: bool = False,
+            dry_run: bool = False,
+        ):
+            """
+            Delete a VAST tenant by name or numeric id. Refuses to delete the default tenant. Requires --read-write.
+
+            Args:
+                cluster: Cluster address or name. Required.
+                name: Tenant name or numeric id to delete. Required.
+                force: When true, pass force=true to VMS to remove remaining child dependencies.
+                dry_run: When true, send nothing: return the requests this would send.
+            """
+            if not read_write:
+                raise ValueError(readonly_error_msg)
+            from .create_functions import delete_tenant
+            return _make_result(_run_write(dry_run, delete_tenant,
+                cluster=cluster,
+                name=name,
+                force=force,
+            ))
 
         @mcp.tool(name="enable_dataengine_vast", description="Enable DataEngine on a VAST tenant (asynchronous; check with dataengine_status_vast)")
         async def enable_dataengine_mcp(
