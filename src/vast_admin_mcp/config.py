@@ -104,6 +104,14 @@ API_CONNECT_TIMEOUT = 5  # Connection timeout for API requests
 API_READ_TIMEOUT = 30  # Read timeout for API requests
 API_MAX_RETRIES = 1  # Maximum number of retries for failed API requests
 
+# Parallel list API workers (override with VAST_ADMIN_MCP_*_WORKERS env vars)
+# Cluster-level: list_dynamic / list_clusters fan-out across configured clusters
+API_PARALLEL_CLUSTER_WORKERS = int(os.environ.get('VAST_ADMIN_MCP_CLUSTER_WORKERS', '8'))
+# Per-row enrichments (e.g. tenants capacity) on the same cluster
+API_PARALLEL_ROW_WORKERS = int(os.environ.get('VAST_ADMIN_MCP_ROW_WORKERS', '16'))
+# Concurrent primary API endpoints within one command
+API_PARALLEL_ENDPOINT_WORKERS = int(os.environ.get('VAST_ADMIN_MCP_ENDPOINT_WORKERS', '4'))
+
 # Logging constants
 LOG_FILE_MAX_BYTES = 548576  # 0.5 MB - maximum size of log file before rotation
 LOG_FILE_BACKUP_COUNT = 5  # Number of backup log files to keep

@@ -34,6 +34,7 @@ from .client import (
 )
 from .template_parser import TemplateParser
 from .command_executor import CommandExecutor
+from .parallel import cluster_workers, gather_lists_parallel, map_parallel
 from vastpy import VASTClient
 
 
@@ -800,8 +801,146 @@ def _cluster_gui_capacity(cluster_row: Dict) -> Dict[str, str]:
     }
 
 
+def _format_cluster_version(sw_version) -> str:
+    """Format sw_version/build like list_clusters: first 4 dotted parts when available."""
+    if isinstance(sw_version, str) and "." in sw_version and len(sw_version.split(".")) >= 4:
+        return ".".join(sw_version.split(".")[:4])
+    return sw_version if sw_version not in (None, '') else 'N/A'
+
+
+def _cluster_row_unavailable(cluster_label: str, state: str = 'N/A', version: str = 'N/A',
+                             throughput: str = 'N/A') -> Dict:
+    """list_clusters row when cluster-privilege metrics are unavailable (tenant admin / errors)."""
+    return {
+        'Cluster': cluster_label,
+        'State': state,
+        'Version': version,
+        'Uptime': 'N/A',
+        'Usable Used': 'N/A',
+        'Logical Used': 'N/A',
+        'Usable Pending Deletion': 'N/A',
+        'Logical Pending Deletion': 'N/A',
+        'Usable Free': 'N/A',
+        'Logical Free': 'N/A',
+        'Usable Capacity': 'N/A',
+        'Logical Capacity': 'N/A',
+        'DRR': 'N/A',
+        'IOPS': 'N/A',
+        'Throughput': throughput,
+    }
+
+
+def _list_cluster_tenant_admin(cluster_info: Dict, config: Dict) -> Dict:
+    """Limited cluster row for tenant-admin credentials (no /clusters privilege APIs)."""
+    cluster = cluster_info['cluster']
+    name = cluster_info.get('cluster_name') or cluster
+    version = _format_cluster_version(cluster_info.get('vast_version'))
+    state = 'N/A'
+
+    try:
+        client = create_vast_client(cluster)
+        status = client.dashboard.status.get()
+        status_clusters = (status or {}).get('clusters') or []
+        if status_clusters:
+            c = status_clusters[0]
+            name = c.get('name') or name
+            state = c.get('state') or state
+            if c.get('build'):
+                version = _format_cluster_version(c.get('build'))
+            if name and cluster_info.get('cluster_name') != name:
+                cluster_info['cluster_name'] = name
+                from .config import save_config, clear_config_cache
+                save_config(config)
+                clear_config_cache()
+    except Exception as e:
+        logging.debug(f"dashboard.status unavailable for tenant-admin cluster {cluster}: {e}")
+
+    logging.info(
+        f"Listing tenant-admin cluster {cluster} ({name}) without cluster-privilege metrics"
+    )
+    return _cluster_row_unavailable(name, state=state, version=version)
+
+
+def _list_one_cluster_entry(cluster_info: Dict, config: Dict, config_lock) -> List[Dict]:
+    """Fetch list_clusters row(s) for one configured cluster (safe to run in a worker)."""
+    from .client import has_cluster_privileges
+    from .config import save_config, clear_config_cache
+
+    if not has_cluster_privileges(cluster_info):
+        return [_list_cluster_tenant_admin(cluster_info, config)]
+
+    cluster = cluster_info['cluster']
+    try:
+        client = create_vast_client(cluster)
+        whitelist = get_api_whitelist()
+        all_clusters_dict = call_vast_api(
+            client=client,
+            endpoint='clusters',
+            method='get',
+            params={'page_size': REST_PAGE_SIZE},
+            whitelist=whitelist
+        )
+        rows = []
+        config_updated = False
+        for c in all_clusters_dict:
+            cluster_name_from_api = c.get('name')
+            if cluster_name_from_api:
+                with config_lock:
+                    for cfg_cluster in config['clusters']:
+                        if cfg_cluster['cluster'] == cluster:
+                            if cfg_cluster.get('cluster_name') != cluster_name_from_api:
+                                cfg_cluster['cluster_name'] = cluster_name_from_api
+                                config_updated = True
+                                logging.debug(
+                                    f"Updated cluster_name for {cluster}: {cluster_name_from_api}"
+                                )
+                            break
+
+            rows.append({
+                'Cluster': c['name'],
+                'State': c['state'],
+                'Version': _format_cluster_version(c.get('sw_version')),
+                'Uptime': c['uptime'],
+                **_cluster_gui_capacity(c),
+                'IOPS': c['rd_iops'] + c['wr_iops'],
+                'Throughput': pretty_size(c['rd_bw'] + c['wr_bw']) + '/s',
+            })
+
+        if config_updated:
+            with config_lock:
+                save_config(config)
+                clear_config_cache()
+        return rows
+    except Exception as e:
+        logging.error(f"Failed to list cluster: {cluster}. Error: {e}")
+        error_message = str(e)
+        if "Connection refused" in error_message or "Connection refused" in str(e):
+            error_display = "Connection refused"
+        elif "timed out" in error_message.lower() or "timeout" in error_message.lower():
+            error_display = "Connection timeout"
+        elif "Max retries exceeded" in error_message:
+            error_display = "Connection failed (max retries exceeded)"
+        else:
+            error_display = (
+                error_message.split('\n')[0][:50] + "..."
+                if len(error_message) > 50 else error_message
+            )
+        return [_cluster_row_unavailable(
+            cluster_info.get('cluster_name') or cluster,
+            state='ERROR',
+            throughput=error_display,
+        )]
+
+
 def list_clusters(clusters: str = None):
-    """List clusters with status and GUI-aligned capacity info."""
+    """List clusters with status and GUI-aligned capacity info.
+
+    Tenant-admin configured clusters are included with identity fields from config /
+    ``dashboard.status``; capacity, IOPS and throughput stay N/A (those need cluster privileges).
+    Configured clusters are queried in parallel.
+    """
+    import threading
+
     config = load_config()
     if clusters:
         clusters = clusters.split(',')
@@ -819,110 +958,24 @@ def list_clusters(clusters: str = None):
         clusters = [c.strip() for c in clusters]
     logging.info(f"Listing clusters: {clusters if clusters else 'all'}")
 
-    #return list of clusters with status and general info
-    clusters_table = []
+    selected = []
     for cluster_info in config['clusters']:
-
-        # display information only for the specified clusters
-        # Check both cluster address and cluster_name
         if clusters:
-            cluster_match = (cluster_info['cluster'] in clusters or 
-                           cluster_info.get('cluster_name') in clusters)
+            cluster_match = (
+                cluster_info['cluster'] in clusters
+                or cluster_info.get('cluster_name') in clusters
+            )
             if not cluster_match:
                 continue
-        
-        # Check if this is a legacy version (< 5.3) - treat as SUPER_ADMIN
-        from .utils import is_vast_version_legacy
-        vast_version = cluster_info.get('vast_version', '')
-        is_legacy = is_vast_version_legacy(vast_version)
-        
-        # Skip cluster only if it's not SUPER_ADMIN and not legacy version
-        if not is_legacy and cluster_info.get('user_type') != 'SUPER_ADMIN':
-            logging.info(f"Skipping cluster: {cluster_info['cluster']} since credentials are not for a super admin user")
-        else:
-            try:
-                cluster = cluster_info['cluster']
-                client = create_vast_client(cluster)
-                whitelist = get_api_whitelist()
-                all_clusters_dict = call_vast_api(
-                    client=client,
-                    endpoint='clusters',
-                    method='get',
-                    params={'page_size': REST_PAGE_SIZE},
-                    whitelist=whitelist
-                )
-                # Convert to dict format expected by code
-                all_clusters = {'results': all_clusters_dict}
-                
-                # Update config with cluster_name for this cluster address
-                # This supports cluster renames and allows searching by cluster name
-                config_updated = False
-                for c in all_clusters['results']:
-                    cluster_name_from_api = c.get('name')
-                    if cluster_name_from_api:
-                        # Find the cluster config entry by address
-                        for cfg_cluster in config['clusters']:
-                            if cfg_cluster['cluster'] == cluster:
-                                # Update cluster_name if it's different or missing
-                                if cfg_cluster.get('cluster_name') != cluster_name_from_api:
-                                    cfg_cluster['cluster_name'] = cluster_name_from_api
-                                    config_updated = True
-                                    logging.debug(f"Updated cluster_name for {cluster}: {cluster_name_from_api}")
-                                break
-                    
-                    cl = {
-                        'Cluster': c['name'],
-                        'State': c['state'],
-                        'Version': ".".join(c['sw_version'].split(".")[:4]) if isinstance(c['sw_version'], str) and "." in c['sw_version'] and len(c['sw_version'].split(".")) >= 4 else c['sw_version'],
-                        'Uptime': c['uptime'],
-                        **_cluster_gui_capacity(c),
-                        'IOPS': c['rd_iops'] + c['wr_iops'],
-                        'Throughput': pretty_size(c['rd_bw'] + c['wr_bw']) + '/s'
-                        }
-                    clusters_table.append(cl)
-                
-                # Save updated config if cluster_name was added/updated
-                if config_updated:
-                    from .config import save_config, clear_config_cache
-                    save_config(config)
-                    clear_config_cache()  # Clear cache so next load gets updated config
-            except Exception as e:
-                cluster = cluster_info['cluster']
-                logging.error(f"Failed to list cluster: {cluster}. Error: {e}")
-                # Add error entry instead of raising - continue with other clusters
-                error_message = str(e)
-                # Extract a shorter error message for display
-                if "Connection refused" in error_message or "Connection refused" in str(e):
-                    error_display = "Connection refused"
-                elif "timed out" in error_message.lower() or "timeout" in error_message.lower():
-                    error_display = "Connection timeout"
-                elif "Max retries exceeded" in error_message:
-                    error_display = "Connection failed (max retries exceeded)"
-                else:
-                    # Use first part of error message, limit length
-                    error_display = error_message.split('\n')[0][:50] + "..." if len(error_message) > 50 else error_message
-                
-                # Add error entry with cluster address/name
-                error_cluster = {
-                    'Cluster': cluster,
-                    'State': 'ERROR',
-                    'Version': 'N/A',
-                    'Uptime': 'N/A',
-                    'Usable Used': 'N/A',
-                    'Logical Used': 'N/A',
-                    'Usable Pending Deletion': 'N/A',
-                    'Logical Pending Deletion': 'N/A',
-                    'Usable Free': 'N/A',
-                    'Logical Free': 'N/A',
-                    'Usable Capacity': 'N/A',
-                    'Logical Capacity': 'N/A',
-                    'DRR': 'N/A',
-                    'IOPS': 'N/A',
-                    'Throughput': error_display  # Use this field to show error
-                }
-                clusters_table.append(error_cluster)
-                # Continue with next cluster instead of raising   
-    return clusters_table
+        selected.append(cluster_info)
+
+    config_lock = threading.Lock()
+    return gather_lists_parallel(
+        selected,
+        lambda info: _list_one_cluster_entry(info, config, config_lock),
+        max_workers=cluster_workers(),
+        label='list-clusters',
+    )
 
 
 def list_view_instances(cluster: str, tenant: str = None, name: str = None, path: str = None) -> List[Dict]:
@@ -3511,52 +3564,56 @@ def list_dynamic(command_name: str, **kwargs) -> List[Dict]:
         if not cluster_list:
             raise ValueError("No clusters configured. Please run 'vast-admin-mcp setup' to configure clusters.")
     
-    # Execute command for each cluster and combine results
-    all_results = []
+    # Execute command for each cluster in parallel and combine results (order preserved)
     config = load_config()
-    
-    # Cache for clients to reuse across cluster resolutions
-    cluster_clients = {}  # cluster_address -> client (reuse clients)
-    per_request_auth_errors = []  # missing/refused per-user VAST tokens (per_request clusters only)
-    
-    for cluster_arg_item in cluster_list:
-        # Use shared resolution function with client cache
+    cluster_kwargs_base = {
+        k: v for k, v in kwargs.items() if k not in ['cluster', 'clusters', 'order', 'top']
+    }
+
+    def _run_cluster(cluster_arg_item: str) -> Tuple[List[Dict], Optional[BaseException]]:
+        # Each worker resolves/creates its own client (no shared mutable client cache).
         try:
-            cluster_address, cluster_config, cluster_name = resolve_cluster_identifier(
-                cluster_arg_item, config, client_cache=cluster_clients
+            cluster_address, _cluster_config, cluster_name = resolve_cluster_identifier(
+                cluster_arg_item, config
             )
         except ValueError as e:
             logging.error(f"Error resolving cluster {cluster_arg_item}: {e}")
-            continue
-        
-        # Create kwargs for this cluster execution
-        # Don't include 'cluster' in kwargs - the executor already has the correct cluster address
-        # The cluster name will be added to results during field transformation
-        cluster_kwargs = {k: v for k, v in kwargs.items() if k not in ['cluster', 'clusters', 'order', 'top']}
-        
-        # Create executor with cluster address (for API calls)
-        # Reuse client if we already have one to avoid redundant create_vast_client calls
-        cached_client = cluster_clients.get(cluster_address)
-        executor = CommandExecutor(parser, cluster=cluster_address, client=cached_client)
-        # Cache the client for future use if we just created it
-        if executor.client and cluster_address not in cluster_clients:
-            cluster_clients[cluster_address] = executor.client
-        
-        # Execute command for this cluster (without ordering and top limit - apply after combining all clusters)
+            return [], None
+
+        executor = CommandExecutor(parser, cluster=cluster_address)
         try:
-            # Pass cluster name separately so it can be used in field transformation ($(cluster))
-            # The executor already has the cluster address set, so it won't use the default
-            cluster_kwargs_with_name = cluster_kwargs.copy()
-            cluster_kwargs_with_name['cluster'] = cluster_name  # For $(cluster) field transformation
-            
-            results = executor.execute(command_name, cluster_kwargs_with_name)
-            all_results.extend(results)
+            cluster_kwargs_with_name = cluster_kwargs_base.copy()
+            cluster_kwargs_with_name['cluster'] = cluster_name
+            return executor.execute(command_name, cluster_kwargs_with_name), None
+        except PerRequestAuthRequired as e:
+            logging.error(
+                f"Error executing dynamic command {command_name} on cluster {cluster_name}: {e}"
+            )
+            return [], e
         except Exception as e:
-            logging.error(f"Error executing dynamic command {command_name} on cluster {cluster_name}: {e}")
-            if isinstance(e, PerRequestAuthRequired):
-                per_request_auth_errors.append(e)
-            # Continue with other clusters even if one fails
-            continue
+            logging.error(
+                f"Error executing dynamic command {command_name} on cluster {cluster_name}: {e}"
+            )
+            return [], None
+
+    started = time.perf_counter()
+    cluster_outcomes = map_parallel(
+        cluster_list,
+        _run_cluster,
+        max_workers=cluster_workers(),
+        label=f'list-{command_name}-clusters',
+    )
+    all_results: List[Dict] = []
+    per_request_auth_errors = []
+    for rows, err in cluster_outcomes:
+        if rows:
+            all_results.extend(rows)
+        if isinstance(err, PerRequestAuthRequired):
+            per_request_auth_errors.append(err)
+    logging.info(
+        f"list_dynamic '{command_name}': {len(cluster_list)} cluster(s), "
+        f"{len(all_results)} row(s) in {time.perf_counter() - started:.2f}s"
+    )
 
     # Nothing came back and a per-user token was missing or refused: say so instead of an empty list.
     if not all_results and per_request_auth_errors:
@@ -3636,21 +3693,30 @@ def list_merged(command_name: str, **kwargs) -> List[Dict]:
     # Get merged field set (all fields from first function, then unique from others)
     merged_field_names = template_parser.get_merged_fields(command_name)
     
-    # Execute each source function and collect results
+    # Execute each source function (in parallel) and collect results
     all_results = []
     errors = []
-    
-    for func_name in source_functions:
+
+    def _run_source(func_name: str) -> Tuple[str, List[Dict], Optional[BaseException]]:
         try:
-            # Execute source function with same kwargs
-            results = list_dynamic(func_name, **kwargs)
-            all_results.extend(results)
+            return func_name, list_dynamic(func_name, **kwargs), None
         except Exception as e:
-            error_msg = f"Error executing source function '{func_name}' for merged command '{command_name}': {e}"
+            return func_name, [], e
+
+    source_outcomes = map_parallel(
+        source_functions,
+        _run_source,
+        max_workers=cluster_workers(),
+        label=f'list-merged-{command_name}',
+    )
+    for func_name, results, err in source_outcomes:
+        if err is not None:
+            error_msg = f"Error executing source function '{func_name}' for merged command '{command_name}': {err}"
             logging.error(error_msg)
             errors.append(error_msg)
-            # Continue with other functions even if one fails
-    
+            continue
+        all_results.extend(results)
+
     # If all functions failed, raise an error
     if not all_results and errors:
         raise ValueError(f"All source functions failed for merged command '{command_name}': {'; '.join(errors)}")
