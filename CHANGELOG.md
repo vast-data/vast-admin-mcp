@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.1] - 2026-12-24
+
+### Added
+
+- **Parallel list APIs** -- `list_dynamic` / `list_clusters` / merged list commands fan out across clusters, concurrent primary endpoints, and per-row enrichments (e.g. tenant capacity) via a shared thread pool (`vast_admin_mcp.parallel`). Tune with `VAST_ADMIN_MCP_CLUSTER_WORKERS` (default 8), `VAST_ADMIN_MCP_ROW_WORKERS` (default 16), and `VAST_ADMIN_MCP_ENDPOINT_WORKERS` (default 4). Wall-clock timing is logged at INFO (e.g. `list tenants --debug`).
+- **Tenant-admin cluster discovery** -- `list_clusters_vast` includes clusters configured with `TENANT_ADMIN` credentials. Identity fields come from config / `dashboard.status`; cluster-privilege metrics (capacity, IOPS, throughput) stay `N/A` instead of calling `GET /clusters` (403).
+- **Tenant-admin `list_tenants`** -- skips `GET /tenants` for tenant-admin credentials and returns the caller's own tenant (`login` / identify / config). Skips per-row capacity enrichments that would 403 in that mode.
+
+### Changed
+
+- Shared helpers `has_cluster_privileges` and `resolve_own_tenant` centralize privilege checks and own-tenant resolution used by list paths.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added

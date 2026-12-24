@@ -8,6 +8,7 @@ username/password look the configured user up with ``managers/?username=``.
 
 import base64
 import json
+import logging
 import time
 from typing import Any, Dict, List, Optional
 
@@ -107,6 +108,51 @@ def whoami(cluster: str) -> Dict[str, Any]:
     identity = identify(client, cluster_address, cluster_info, get_api_whitelist())
     identity.pop('tenant_guid', None)
     return identity
+
+
+def resolve_own_tenant(
+    client,
+    cluster_address: str,
+    cluster_info: Dict[str, Any],
+    whitelist: Optional[Dict[str, List[str]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Caller's own tenant without listing ``/tenants`` (tenant admins get 403 there).
+
+    Preference: ``login`` (password auth) → ``identify`` (per-request / managers) → config tenant.
+    Returns ``{'id', 'name', 'guid'}`` with whatever fields are available.
+    """
+    from .client import _uses_api_token
+    from .request_auth import uses_per_request_auth
+
+    # Password auth: login works even when temporary-password / tenant-admin blocks /tenants.
+    if not _uses_api_token(cluster_info) and not uses_per_request_auth(cluster_info):
+        try:
+            login = client.login.get()
+            if isinstance(login, dict):
+                tenant = login.get('tenant') if isinstance(login.get('tenant'), dict) else {}
+                name = tenant.get('name') or cluster_info.get('tenant')
+                tenant_id = login.get('tenant_id', tenant.get('id'))
+                if name or tenant_id is not None:
+                    return {'id': tenant_id, 'name': name, 'guid': None}
+        except Exception as e:
+            logging.debug(f"login unavailable for own-tenant on {cluster_address}: {e}")
+
+    try:
+        own = identify(client, cluster_address, cluster_info, whitelist)
+        name = own.get('tenant_name') or cluster_info.get('tenant')
+        if name or own.get('tenant_id') is not None:
+            return {
+                'id': own.get('tenant_id'),
+                'name': name,
+                'guid': own.get('tenant_guid'),
+            }
+    except Exception as e:
+        logging.debug(f"identify unavailable for own-tenant on {cluster_address}: {e}")
+
+    name = cluster_info.get('tenant')
+    if name:
+        return {'id': None, 'name': name, 'guid': None}
+    return None
 
 
 def clear_identity_cache() -> None:

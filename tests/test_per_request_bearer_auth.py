@@ -222,6 +222,7 @@ class TestTokenRejection(Base):
         self.response = FakeResponse(403, self.BAD_TOKEN)
         with with_headers({"X-VAST-Bearer": "cluster-one=expired"}):
             ex = CommandExecutor.__new__(CommandExecutor)
+            ex.cluster = "cluster-one"
             ex.client = client_module.create_vast_client("cluster-one")
             ex.template_parser = type("TP", (), {"get_api_whitelist": lambda self: {"views": ["get"]}})()
             with self.assertRaises(PerRequestTokenRejected):
