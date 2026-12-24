@@ -291,6 +291,20 @@ def _should_send_tenant(cluster_info: Dict[str, Any]) -> bool:
     )
 
 
+def has_cluster_privileges(cluster_info: Dict[str, Any]) -> bool:
+    """True when credentials can use cluster-admin APIs (clusters, tenants list, etc.).
+
+    Legacy VMS (< 5.3) and SUPER_ADMIN are treated as cluster-privileged. Tenant admins
+    get 403 on those endpoints and must use limited / own-tenant fallbacks.
+    """
+    from .utils import is_vast_version_legacy
+
+    vast_version = cluster_info.get('vast_version', '')
+    if is_vast_version_legacy(vast_version):
+        return True
+    return cluster_info.get('user_type') == 'SUPER_ADMIN'
+
+
 def _create_client_from_cluster_info(cluster_address: str, cluster_info: Dict[str, Any], version: str = 'latest') -> VASTClient:
     """Create a VASTClient from stored cluster config, supporting password or API token auth.
 

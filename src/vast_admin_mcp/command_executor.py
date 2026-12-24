@@ -18,8 +18,10 @@ from typing import Dict, List, Any, Optional, Tuple
 
 from .request_auth import PerRequestAuthRequired
 from .template_parser import TemplateParser
-from .client import create_vast_client, call_vast_api
+from .client import create_vast_client, call_vast_api, has_cluster_privileges, resolve_cluster_identifier
 from .config import load_config, JQ_TIMEOUT_SECONDS
+from .identity import resolve_own_tenant
+from .parallel import endpoint_workers, map_parallel, row_workers
 from .utils import (
     parse_filter_value, parse_capacity_value, parse_order_spec, apply_ordering, 
     format_time_delta, normalize_field_name, parse_time_duration, to_python_name, to_raw_field_name
@@ -380,43 +382,79 @@ class CommandExecutor:
         """Format a UTC datetime as an ISO 8601 timestamp with Z suffix."""
         return value.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
     
-    def _execute_api_calls(self, command_name: str, api_params: Dict[str, Dict]) -> Dict[str, List[Dict]]:
-        """Execute API calls for all endpoints using unified API call function"""
-        # Get whitelist from template parser
-        whitelist = self.template_parser.get_api_whitelist()
-        
-        api_data = {}
-        
-        for endpoint, params in api_params.items():
-            try:
-                # Create a copy of params to avoid modifying the original
-                request_params = params.copy()
-                
-                # Handle tenant_id separately if present
-                tenant_id = request_params.pop('tenant_id', None)
-                
-                # Use unified API call function
-                all_results = call_vast_api(
-                    client=self.client,
-                    endpoint=endpoint,
-                    method='get',
-                    params=request_params,
-                    tenant_id=tenant_id,
-                    whitelist=whitelist
+    def _cluster_config(self) -> Dict[str, Any]:
+        """Resolved config entry for this executor's cluster address, or empty dict."""
+        if not self.cluster:
+            return {}
+        try:
+            _, cluster_info, _ = resolve_cluster_identifier(self.cluster, load_config())
+            return cluster_info or {}
+        except Exception as e:
+            logging.debug(f"Could not resolve cluster config for {self.cluster}: {e}")
+            return {}
+
+    def _fetch_endpoint(self, endpoint: str, params: Dict, whitelist: Dict,
+                        cluster_info: Dict[str, Any]) -> Tuple[str, List[Dict]]:
+        """Fetch one list endpoint; returns (endpoint, rows). Raises PerRequestAuthRequired."""
+        # Tenant admins cannot list /tenants (403). Return their own tenant instead.
+        if endpoint == 'tenants' and cluster_info and not has_cluster_privileges(cluster_info):
+            own = resolve_own_tenant(self.client, self.cluster, cluster_info, whitelist)
+            if own:
+                logging.info(
+                    f"Tenant-admin on {self.cluster}: using own tenant "
+                    f"'{own.get('name')}' instead of GET /tenants"
                 )
-                
-                api_data[endpoint] = all_results
-            except PerRequestAuthRequired:
-                # Per-user credentials missing or refused: fail the call, never answer with an empty list.
-                raise
+                return endpoint, [own]
+            logging.warning(
+                f"Tenant-admin on {self.cluster}: could not resolve own tenant; "
+                f"returning empty tenants list"
+            )
+            return endpoint, []
+
+        request_params = params.copy()
+        tenant_id = request_params.pop('tenant_id', None)
+        all_results = call_vast_api(
+            client=self.client,
+            endpoint=endpoint,
+            method='get',
+            params=request_params,
+            tenant_id=tenant_id,
+            whitelist=whitelist
+        )
+        return endpoint, all_results
+
+    def _execute_api_calls(self, command_name: str, api_params: Dict[str, Dict]) -> Dict[str, List[Dict]]:
+        """Execute API calls for all endpoints (concurrent when multiple endpoints)."""
+        whitelist = self.template_parser.get_api_whitelist()
+        cluster_info = self._cluster_config()
+        endpoint_items = list(api_params.items())
+
+        def _one(item: Tuple[str, Dict]) -> Tuple[str, List[Dict], Optional[BaseException]]:
+            endpoint, params = item
+            try:
+                ep, rows = self._fetch_endpoint(endpoint, params, whitelist, cluster_info)
+                return ep, rows, None
+            except PerRequestAuthRequired as e:
+                return endpoint, [], e
             except ValueError as e:
-                # Whitelist validation error - log and skip this endpoint
                 logging.error(f"Access denied for endpoint {endpoint}: {e}")
-                api_data[endpoint] = []
+                return endpoint, [], None
             except Exception as e:
                 logging.error(f"Error calling API endpoint {endpoint}: {e}")
-                api_data[endpoint] = []
-        
+                return endpoint, [], None
+
+        outcomes = map_parallel(
+            endpoint_items,
+            _one,
+            max_workers=endpoint_workers(),
+            label=f'{command_name}-endpoints@{self.cluster}',
+        )
+
+        api_data: Dict[str, List[Dict]] = {}
+        for endpoint, rows, err in outcomes:
+            if isinstance(err, PerRequestAuthRequired):
+                raise err
+            api_data[endpoint] = rows
         return api_data
     
     def _apply_client_filters(self, command_name: str, api_data: Dict[str, List[Dict]]) -> Dict[str, List[Dict]]:
@@ -998,81 +1036,107 @@ class CommandExecutor:
         per_row_endpoints = self.template_parser.get_per_row_endpoints(command_name)
         if not per_row_endpoints:
             return base_data
-        
-        from .config import REST_PAGE_SIZE
-        import urllib.parse
-        
-        for row in base_data:
+
+        # Tenant-admin tenants list is synthesized (no /tenants); capacity and similar
+        # per-row calls need privileges that often 403 — leave those fields empty.
+        cluster_info = self._cluster_config()
+        if (
+            command_name == 'tenants'
+            and cluster_info
+            and not has_cluster_privileges(cluster_info)
+        ):
+            logging.info(
+                f"Skipping per-row endpoints for tenant-admin tenants list on {self.cluster}"
+            )
+            return base_data
+
+        whitelist = self.template_parser.get_api_whitelist()
+        jobs: List[Tuple[int, str, Dict[str, Any], Optional[str]]] = []
+
+        for row_idx, row in enumerate(base_data):
             for endpoint_config in per_row_endpoints:
                 endpoint_name = endpoint_config.get('name')
                 query_list = endpoint_config.get('query', [])
-                
+
                 if not endpoint_name:
                     logging.warning(f"Skipping per-row endpoint with missing name")
                     continue
-                
-                # Parse query parameters from row data
-                api_params = {}
+
+                api_params: Dict[str, Any] = {}
+                skip_job = False
                 for query_item in query_list:
                     if '=' not in query_item:
-                        logging.warning(f"Invalid query format '{query_item}' for per-row endpoint '{endpoint_name}', skipping")
-                        continue
-                    
+                        logging.warning(
+                            f"Invalid query format '{query_item}' for per-row endpoint "
+                            f"'{endpoint_name}', skipping"
+                        )
+                        skip_job = True
+                        break
+
                     key, value = query_item.split('=', 1)
                     key = key.strip()
                     value = value.strip()
-                    
-                    # Check if value references a row field (starts with $)
+
                     if value.startswith('$'):
-                        # Extract field name (remove $ prefix)
                         field_name = value[1:]
                         if field_name in row:
                             api_params[key] = row[field_name]
                         else:
-                            logging.warning(f"Field '{field_name}' not found in row for per-row endpoint '{endpoint_name}', skipping parameter '{key}'")
-                            continue
+                            logging.warning(
+                                f"Field '{field_name}' not found in row for per-row endpoint "
+                                f"'{endpoint_name}', skipping parameter '{key}'"
+                            )
+                            skip_job = True
+                            break
                     else:
-                        # Literal value
                         api_params[key] = value
-                
-                # Make API call for this row
-                try:
-                    # Get whitelist from template parser
-                    whitelist = self.template_parser.get_api_whitelist()
-                    
-                    # Handle tenant_id separately if present
-                    request_params = api_params.copy()
-                    tenant_id = request_params.pop('tenant_id', None)
-                    
-                    # Use unified API call function
-                    results = call_vast_api(
-                        client=self.client,
-                        endpoint=endpoint_name,
-                        method='get',
-                        params=request_params,
-                        tenant_id=tenant_id,
-                        whitelist=whitelist
-                    )
-                    
-                    # Handle response structure (per-row calls typically return single objects)
-                    if len(results) == 1:
-                        row[endpoint_name] = results[0]
-                    elif len(results) > 1:
-                        # Multiple results - store as list
-                        row[endpoint_name] = results
-                    else:
-                        # No results
-                        row[endpoint_name] = None
-                    
-                except ValueError as e:
-                    # Whitelist validation error - log and skip this endpoint for this row
-                    logging.error(f"Access denied for per-row endpoint '{endpoint_name}': {e}")
-                    row[endpoint_name] = None
-                except Exception as e:
-                    logging.error(f"Error calling per-row endpoint '{endpoint_name}' for row: {e}")
-                    # Continue with next row even if this endpoint fails
-                    row[endpoint_name] = None
-        
+
+                if skip_job:
+                    continue
+
+                request_params = api_params.copy()
+                tenant_id = request_params.pop('tenant_id', None)
+                jobs.append((row_idx, endpoint_name, request_params, tenant_id))
+
+        if not jobs:
+            return base_data
+
+        def _run_job(job: Tuple[int, str, Dict[str, Any], Optional[str]]):
+            row_idx, endpoint_name, request_params, tenant_id = job
+            try:
+                results = call_vast_api(
+                    client=self.client,
+                    endpoint=endpoint_name,
+                    method='get',
+                    params=request_params,
+                    tenant_id=tenant_id,
+                    whitelist=whitelist
+                )
+                if len(results) == 1:
+                    value = results[0]
+                elif len(results) > 1:
+                    value = results
+                else:
+                    value = None
+                return row_idx, endpoint_name, value, None
+            except ValueError as e:
+                return row_idx, endpoint_name, None, e
+            except Exception as e:
+                return row_idx, endpoint_name, None, e
+
+        outcomes = map_parallel(
+            jobs,
+            _run_job,
+            max_workers=row_workers(),
+            label=f'{command_name}-per-row@{self.cluster}',
+        )
+        for row_idx, endpoint_name, value, err in outcomes:
+            if isinstance(err, ValueError):
+                logging.error(f"Access denied for per-row endpoint '{endpoint_name}': {err}")
+            elif err is not None:
+                logging.error(f"Error calling per-row endpoint '{endpoint_name}' for row: {err}")
+            base_data[row_idx][endpoint_name] = value
+
         return base_data
     
     def _transform_fields(self, command_name: str, data: List[Dict], cli_args: Dict) -> List[Dict]:
